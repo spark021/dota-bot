@@ -6,8 +6,21 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
 }
+
+KNOWN_GEMS = [
+    "Explosive Burst", "Cursed Black", "Deep Green", "Dungeon Doom",
+    "Brusque Britches Beige", "Unhallowed Ground", "Ships in the Night",
+    "Miasmatic Grey", "Plague Grey", "Crystalline Blue", "Rubiline",
+    "Plushy Shag", "Earth Green", "Tnim S'nnam", "Creator's Light",
+    "Prismatic Red", "Prismatic Blue", "Prismatic Gold", "Prismatic Purple",
+    "Prismatic Orange", "Prismatic Verdant Green", "Prismatic Sea Green",
+    "Prismatic Summer Warmth", "Prismatic Champion's Green", "Prismatic Blossom Red",
+    "Prismatic Creator's Light", "Prismatic Miasmatic Grey", "Prismatic Rubiline"
+]
 
 def send_telegram(text):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
@@ -20,52 +33,55 @@ def send_telegram(text):
         })
 
 def scan_market():
-    results = []
-    seen_urls = set()
+    found = []
+    seen = set()
+    scanned_pages = 0
 
     for page in range(1, 16):
         try:
-            search_url = f"https://market.dota2.net/en/?p={page}&search=Fractal%20Horns%20of%20Inner%20Abysm&sd=asc"
-            res = requests.get(search_url, headers=HEADERS, timeout=15)
-            links = re.findall(r'href="(/en/item/[^"]+|https://market\.dota2\.net/en/item/[^"]+)"', res.text)
+            url = f"https://market.dota2.net/en/?p={page}&search=Fractal%20Horns%20of%20Inner%20Abysm&sd=asc"
+            res = requests.get(url, headers=HEADERS, timeout=20)
+            if res.status_code != 200:
+                continue
+            scanned_pages += 1
 
-            for link in links:
-                full_url = link if link.startswith("http") else f"https://market.dota2.net{link}"
-                if full_url in seen_urls:
+            links = re.findall(r'(?:https://market\.dota2\.net)?/en/item/[^\s"\'<>]+', res.text)
+            for l in links:
+                full = l if l.startswith("http") else f"https://market.dota2.net{l}"
+                if full in seen:
                     continue
-                seen_urls.add(full_url)
+                seen.add(full)
 
-                item_res = requests.get(full_url, headers=HEADERS, timeout=15)
-                gem_match = re.search(r'Prismatic:\s*([^<"\n]+)', item_res.text, re.IGNORECASE)
-                if not gem_match:
-                    continue
+                r2 = requests.get(full, headers=HEADERS, timeout=20)
+                html = r2.text
 
-                gem_name = gem_match.group(1).strip()
-                if "Reflection's Shade" in gem_name:
-                    continue
+                matched_gems = []
+                for g in KNOWN_GEMS:
+                    if re.search(re.escape(g), html, re.IGNORECASE):
+                        clean_g = g.replace("Prismatic ", "")
+                        if clean_g not in matched_gems:
+                            matched_gems.append(clean_g)
 
-                price_match = re.search(r'(\d+(?:[.,]\d+)?)\s*(?:₽|\$)|(?:\$)\s*(\d+(?:[.,]\d+)?)', item_res.text)
-                if price_match:
-                    raw_price = (price_match.group(1) or price_match.group(2)).replace(",", ".")
-                    price_val = float(raw_price)
-                else:
-                    price_val = 999999.0
-
-                results.append((price_val, gem_name, full_url))
+                if matched_gems:
+                    p_match = re.search(r'(\d+(?:[.,]\d+)?)\s*(?:USD|\$)|(?:\$)\s*(\d+(?:[.,]\d+)?)', html)
+                    price = float((p_match.group(1) or p_match.group(2)).replace(",", ".")) if p_match else 9999.0
+                    found.append((price, ", ".join(matched_gems), full))
         except Exception:
             continue
 
-    if not results:
-        send_telegram("❌ در این اسکن موردی با جم غیرپیش‌فرض پیدا نشد.")
+    if not found:
+        send_telegram(
+            f"⚠️ اسکن انجام شد ({scanned_pages} صفحه بررسی شد، {len(seen)} لینک آیتم پیدا شد)، "
+            f"اما جم شناخته‌شده‌ای غیر از Reflection's Shade پیدا نشد."
+        )
         return
 
-    results.sort(key=lambda x: x[0])
+    found.sort(key=lambda x: x[0])
+    out = [f"✅ <b>جم‌های پیدا شده ({len(found)} مورد):</b>\n"]
+    for idx, (price, gem, link) in enumerate(found, 1):
+        out.append(f"{idx}. <b>{gem}</b> — <code>${price}</code>\n🔗 <a href='{link}'>خرید</a>\n")
 
-    lines = [f"✅ <b>لیست کامل جم‌های پیدا شده ({len(results)} مورد):</b>\n"]
-    for idx, (price, gem, url) in enumerate(results, start=1):
-        lines.append(f"{idx}. <b>{gem}</b> — قیمت: <code>{price}</code>\n🔗 <a href='{url}'>لینک خرید مستقیم</a>\n")
-
-    send_telegram("\n".join(lines))
+    send_telegram("\n".join(out))
 
 if __name__ == "__main__":
     scan_market()
