@@ -64,10 +64,10 @@ HASH_NAMES = [
 ]
 
 PER_VARIANT_LIMIT = {
-    "Standard": 80,
-    "Inscribed": 80,
-    "Autographed": 60,
-    "Exalted": 60,
+    "Standard": 90,
+    "Inscribed": 90,
+    "Autographed": 70,
+    "Exalted": 70,
 }
 
 
@@ -154,10 +154,12 @@ def fetch_api_listings():
                 cur = payload.get("currency", "USD") if isinstance(payload, dict) else "USD"
                 rows = payload.get("data", []) if isinstance(payload, dict) else []
                 if isinstance(rows, list):
-                    for row in rows[:80]:
-                        if not isinstance(row, dict):
-                            continue
+                    valid_rows = [r for r in rows if isinstance(r, dict)]
+                    valid_rows.sort(key=lambda r: normalize_api_price(r.get("price"), cur))
+                    for row in valid_rows[:90]:
                         price_val = normalize_api_price(row.get("price"), cur)
+                        if price_val >= 999999.0:
+                            continue
                         url = build_item_url(row, h_name)
                         listings.append({
                             "price": price_val,
@@ -173,8 +175,8 @@ def fetch_api_listings():
 
 def extract_valuable_gems_from_page(full_body_text):
     """
-    بخش پایین صفحه (Purchase history / Similar items / Recommended / Other items) را جدا می‌کند
-    و جم‌های باارزش را به صورت دقیق و تمیز پیدا می‌کند.
+    متن صفحه را پس از جدا کردن بخش‌های تاریخچه و آیتم‌های مشابه بررسی می‌کند
+    تا همه جم‌های باارزش واقعیِ آیتم را پیدا کند.
     """
     cut_markers = [
         "purchase history",
@@ -189,26 +191,14 @@ def extract_valuable_gems_from_page(full_body_text):
     cut_idx = len(text)
     for marker in cut_markers:
         idx = lower_text.find(marker)
-        if 80 < idx < cut_idx:
+        if 120 < idx < cut_idx:
             cut_idx = idx
     text = text[:cut_idx]
-
-    # خطوطی که شبیه پیام چت یا خطای سیستمی هستند را حذف می‌کنیم
-    filtered_lines = []
-    for ln in text.splitlines():
-        clean = " ".join(ln.split()).strip()
-        if not clean:
-            continue
-        if re.match(r"^[A-Za-z0-9_.-]{2,25}:\s+", clean):
-            continue
-        filtered_lines.append(clean)
-
-    cleaned_text = "\n".join(filtered_lines)
 
     matched = []
     for gem in sorted(VALUABLE_GEMS, key=len, reverse=True):
         pattern = r"(?<!\w)" + re.escape(gem) + r"(?!\w)"
-        if re.search(pattern, cleaned_text, re.IGNORECASE):
+        if re.search(pattern, text, re.IGNORECASE):
             if gem not in matched:
                 matched.append(gem)
     return matched
@@ -216,25 +206,17 @@ def extract_valuable_gems_from_page(full_body_text):
 
 def scan_market():
     start_time = time.time()
-    max_runtime_sec = 300
+    max_runtime_sec = 320
 
     api_listings = fetch_api_listings()
     raw_candidates = []
     checked_count = 0
-    checked_by_variant = {}
-
-    floor_by_variant = {}
-    for item in api_listings:
-        v = item["variant"]
-        if item["price"] < 999999.0:
-            if v not in floor_by_variant or item["price"] < floor_by_variant[v]:
-                floor_by_variant[v] = item["price"]
 
     targets = []
     per_variant_count = {}
     for item in api_listings:
         v = item["variant"]
-        limit = PER_VARIANT_LIMIT.get(v, 60)
+        limit = PER_VARIANT_LIMIT.get(v, 70)
         per_variant_count[v] = per_variant_count.get(v, 0) + 1
         if per_variant_count[v] <= limit:
             targets.append(item)
@@ -251,21 +233,23 @@ def scan_market():
                 locale="en-US",
             )
             page = context.new_page()
-            page.set_default_timeout(10000)
+            page.set_default_timeout(12000)
 
             for item in targets:
                 if time.time() - start_time > max_runtime_sec:
                     break
                 try:
-                    page.goto(item["url"], wait_until="domcontentloaded", timeout=8000)
-                    page.wait_for_timeout(350)
+                    page.goto(item["url"], wait_until="domcontentloaded", timeout=9000)
+                    try:
+                        page.wait_for_load_state("networkidle", timeout=2500)
+                    except Exception:
+                        page.wait_for_timeout(700)
+
                     checked_count += 1
-                    v = item["variant"]
-                    checked_by_variant[v] = checked_by_variant.get(v, 0) + 1
                     body_text = page.inner_text("body")
                     gems = extract_valuable_gems_from_page(body_text)
                     for g in gems:
-                        raw_candidates.append((item["price"], v, g, item["url"]))
+                        raw_candidates.append((item["price"], item["variant"], g, item["url"]))
                 except Exception:
                     continue
 
@@ -273,6 +257,7 @@ def scan_market():
     except Exception:
         pass
 
+    # برای هر ترکیب (جم + مدل) فقط ارزان‌ترین قیمت را نگه می‌داریم
     cheapest_by_key = {}
     for price_val, variant, gem_name, item_url in raw_candidates:
         key = (gem_name.lower(), variant.lower())
@@ -289,20 +274,15 @@ def scan_market():
     api_status = "فعال" if MARKET_API_KEY else "غیرفعال"
 
     if not found:
-        floor_lines = "\n".join([
-            f"• {v}: <code>${p}</code> ({checked_by_variant.get(v, 0)} بررسی)"
-            for v, p in sorted(floor_by_variant.items())
-        ])
-        msg = (
+        send_telegram(
             f"ℹ️ اسکن انجام شد (<b>{len(api_listings)}</b> آگهی از API، <b>{checked_count}</b> آیتم بررسی‌شده در {elapsed} ثانیه | API: {api_status})، "
-            f"اما جم باارزشی در محدوده بررسی‌شده پیدا نشد."
+            f"اما جم باارزشی پیدا نشد."
         )
-        if floor_lines:
-            msg += f"\n\n📉 <b>ارزان‌ترین قیمت و تعداد بررسی هر مدل:</b>\n{floor_lines}"
-        send_telegram(msg)
         return
 
-    lines = [f"💎 <b>ارزان‌ترین جم‌های باارزش ({len(found)} مورد | API: {api_status}):</b>\n"]
+    lines = [
+        f"💎 <b>ارزان‌ترین جم‌های باارزش ({len(found)} ترکیب | {checked_count} آیتم بررسی در {elapsed}s):</b>\n"
+    ]
     for idx, (price, variant, gem, link) in enumerate(found, 1):
         p_str = f"${price}" if price < 999999.0 else "نامشخص"
         badge = "⭐ " if gem.lower() in PRIORITY_GEMS else ""
