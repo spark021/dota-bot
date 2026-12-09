@@ -77,7 +77,6 @@ def normalize_api_price(raw_price):
         val = float(raw_price)
         if val <= 0:
             return 999999.0
-        # در API v2.0 قیمت‌ها گاهی به صورت واحد فرعی (مثل 1000 برای 1 USD یا 100 برای 1 RUB) برمی‌گردند
         if val > 5000:
             return round(val / 1000.0, 3)
         return round(val, 3)
@@ -90,7 +89,6 @@ def fetch_api_offers():
         return api_items
 
     headers = {"X-API-KEY": MARKET_API_KEY}
-
     for h_name in HASH_NAMES:
         variant = detect_variant_strict(h_name) or "Standard"
         try:
@@ -110,7 +108,6 @@ def fetch_api_offers():
                         link = f"https://market.dota2.net/en/?search={requests.utils.quote(h_name)}&sd=asc"
                         if item_id:
                             link = f"https://market.dota2.net/en/item/{item_id}-{requests.utils.quote(h_name)}/"
-
                         gems = find_gems_in_text(str(row))
                         api_items.append({
                             "price": p_float,
@@ -160,6 +157,7 @@ def scan_market():
     deep_checked_items = 0
     empty_pages_streak = 0
     max_pages = 35
+    debug_info = ""
 
     try:
         with sync_playwright() as p:
@@ -173,7 +171,7 @@ def scan_market():
                 locale="en-US"
             )
             page = context.new_page()
-            page.set_default_timeout(15000)
+            page.set_default_timeout(18000)
 
             for p_num in range(1, max_pages + 1):
                 if time.time() - start_time > max_runtime_sec:
@@ -181,11 +179,17 @@ def scan_market():
 
                 try:
                     url = f"https://market.dota2.net/en/?p={p_num}&search=Fractal%20Horns%20of%20Inner%20Abysm&sd=asc"
-                    page.goto(url, wait_until="domcontentloaded", timeout=18000)
-                    page.wait_for_timeout(1400)
+                    resp = page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                    page.wait_for_timeout(1800)
 
                     html = page.content()
                     soup = BeautifulSoup(html, "html.parser")
+                    body_preview = " ".join(page.inner_text("body").split())[:160]
+
+                    all_item_links = [
+                        a["href"].strip() for a in soup.find_all("a", href=True)
+                        if "/item/" in a["href"]
+                    ]
 
                     page_items = []
                     for a in soup.find_all("a", href=True):
@@ -193,10 +197,14 @@ def scan_market():
                         a_text = a.get_text(" ", strip=True)
                         full_url = href if href.startswith("http") else f"https://market.dota2.net{href}"
                         var_from_link = detect_variant_strict(f"{full_url} {a_text}")
-                        if "/item/" in href and var_from_link:
+                        if "/item/" in href and (var_from_link or "fractal" in href.lower()):
                             if full_url not in seen_links:
                                 seen_links.add(full_url)
-                                page_items.append((full_url, a, var_from_link))
+                                page_items.append((full_url, a, var_from_link or "Standard"))
+
+                    if p_num == 1 and not page_items:
+                        st = resp.status if resp else "None"
+                        debug_info = f"\nوضعیت صفحه ۱: HTTP {st} | لینک‌های /item/: {len(all_item_links)} | متن: <code>{body_preview}</code>"
 
                     if not page_items:
                         empty_pages_streak += 1
@@ -218,8 +226,8 @@ def scan_market():
 
                         if p_num <= 4 or hint_in_card:
                             try:
-                                page.goto(item_url, wait_until="domcontentloaded", timeout=8500)
-                                page.wait_for_timeout(450)
+                                page.goto(item_url, wait_until="domcontentloaded", timeout=9000)
+                                page.wait_for_timeout(500)
                                 deep_checked_items += 1
                                 item_text = page.inner_text("body")
                                 price_val, matched = extract_item_price_and_gems(item_text)
@@ -228,12 +236,15 @@ def scan_market():
                             except Exception:
                                 pass
 
-                except Exception:
+                except Exception as e:
+                    if p_num == 1 and not debug_info:
+                        debug_info = f"\nخطای صفحه ۱: <code>{str(e)[:150]}</code>"
                     continue
 
             browser.close()
-    except Exception:
-        pass
+    except Exception as e:
+        if not debug_info:
+            debug_info = f"\nخطای مرورگر: <code>{str(e)[:150]}</code>"
 
     gem_freq = {}
     for _, _, gems_list, _, _ in raw_candidates:
@@ -263,7 +274,7 @@ def scan_market():
     if not found:
         send_telegram(
             f"ℹ️ اسکن انجام شد (<b>{scanned_pages}</b> صفحه، <b>{deep_checked_items}</b> آیتم در {elapsed} ثانیه | API: {api_status})، "
-            f"اما جم غیرپیش‌فرض پیدا نشد."
+            f"اما جم غیرپیش‌فرض پیدا نشد.{debug_info}"
         )
         return
 
