@@ -74,99 +74,108 @@ def find_gems_in_text(text):
 
 def scan_market():
     start_time = time.time()
-    max_runtime_sec = 110  # سقف ایمنی حدود ۲ دقیقه
+    max_runtime_sec = 115
 
     found = []
     seen_links = set()
     scanned_pages = 0
     deep_checked_items = 0
+    empty_pages_streak = 0
+    last_err = ""
     max_pages = 40
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-blink-features=AutomationControlled"]
-        )
-        context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            viewport={"width": 1366, "height": 900},
-            locale="en-US"
-        )
-        page = context.new_page()
-        page.set_default_timeout(12000)
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-blink-features=AutomationControlled"]
+            )
+            context = browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                viewport={"width": 1366, "height": 900},
+                locale="en-US"
+            )
+            page = context.new_page()
+            page.set_default_timeout(25000)
 
-        for p_num in range(1, max_pages + 1):
-            if time.time() - start_time > max_runtime_sec:
-                break
-
-            try:
-                # مرتب‌سازی از ارزان‌ترین به گران‌ترین (sd=asc)
-                url = f"https://market.dota2.net/en/?p={p_num}&search=Fractal%20Horns%20of%20Inner%20Abysm&sd=asc"
-                page.goto(url, wait_until="domcontentloaded", timeout=12000)
-                page.wait_for_timeout(1600)
-
-                html = page.content()
-                soup = BeautifulSoup(html, "html.parser")
-
-                page_items = []
-                for a in soup.find_all("a", href=True):
-                    href = a["href"].strip()
-                    a_text = a.get_text(" ", strip=True)
-                    combined_label = f"{href} {a_text}"
-                    if "/item/" in href and detect_variant(combined_label):
-                        full_url = href if href.startswith("http") else f"https://market.dota2.net{href}"
-                        if full_url not in seen_links:
-                            seen_links.add(full_url)
-                            page_items.append((full_url, a))
-
-                if not page_items:
+            for p_num in range(1, max_pages + 1):
+                if time.time() - start_time > max_runtime_sec:
                     break
 
-                scanned_pages += 1
+                try:
+                    url = f"https://market.dota2.net/en/?p={p_num}&search=Fractal%20Horns%20of%20Inner%20Abysm&sd=asc"
+                    page.goto(url, wait_until="domcontentloaded", timeout=25000)
+                    page.wait_for_timeout(2000)
 
-                for item_url, a_tag in page_items:
-                    if time.time() - start_time > max_runtime_sec:
-                        break
+                    html = page.content()
+                    soup = BeautifulSoup(html, "html.parser")
 
-                    parent = a_tag.parent
-                    for _ in range(3):
-                        if parent and parent.parent:
-                            parent = parent.parent
-                    card_text = parent.get_text(" | ", strip=True) if parent else a_tag.get_text(" ", strip=True)
+                    page_items = []
+                    for a in soup.find_all("a", href=True):
+                        href = a["href"].strip()
+                        a_text = a.get_text(" ", strip=True)
+                        combined_label = f"{href} {a_text}"
+                        if "/item/" in href and detect_variant(combined_label):
+                            full_url = href if href.startswith("http") else f"https://market.dota2.net{href}"
+                            if full_url not in seen_links:
+                                seen_links.add(full_url)
+                                page_items.append((full_url, a))
 
-                    variant = detect_variant(f"{item_url} {card_text}") or "Standard"
-                    price_val = extract_price_near(card_text)
-                    matched = find_gems_in_text(card_text)
+                    if not page_items:
+                        empty_pages_streak += 1
+                        if empty_pages_streak >= 2 and p_num > 1:
+                            break
+                        continue
 
-                    # بررسی عمیق برای ارزان‌ترین‌ها (صفحه ۱ تا ۳) یا هر کارتی که نشانه جم دارد
-                    hint_in_card = bool(re.search(r"prismatic|gem|socket|paint", card_text, re.IGNORECASE))
-                    if not matched and (p_num <= 3 or hint_in_card):
-                        try:
-                            page.goto(item_url, wait_until="domcontentloaded", timeout=9000)
-                            page.wait_for_timeout(700)
-                            item_body = page.inner_text("body")
-                            deep_checked_items += 1
-                            matched = find_gems_in_text(item_body)
-                            if price_val >= 999999.0:
-                                price_val = extract_price_near(item_body)
-                        except Exception:
-                            pass
+                    empty_pages_streak = 0
+                    scanned_pages += 1
 
-                    gem_str = ", ".join(matched)
-                    if matched and "Reflection's Shade" not in gem_str:
-                        found.append((price_val, variant, gem_str, item_url, p_num))
+                    for item_url, a_tag in page_items:
+                        if time.time() - start_time > max_runtime_sec:
+                            break
 
-            except Exception:
-                break
+                        parent = a_tag.parent
+                        for _ in range(3):
+                            if parent and parent.parent:
+                                parent = parent.parent
+                        card_text = parent.get_text(" | ", strip=True) if parent else a_tag.get_text(" ", strip=True)
 
-        browser.close()
+                        variant = detect_variant(f"{item_url} {card_text}") or "Standard"
+                        price_val = extract_price_near(card_text)
+                        matched = find_gems_in_text(card_text)
+
+                        hint_in_card = bool(re.search(r"prismatic|gem|socket|paint", card_text, re.IGNORECASE))
+                        if not matched and (p_num <= 3 or hint_in_card):
+                            try:
+                                page.goto(item_url, wait_until="domcontentloaded", timeout=12000)
+                                page.wait_for_timeout(800)
+                                item_body = page.inner_text("body")
+                                deep_checked_items += 1
+                                matched = find_gems_in_text(item_body)
+                                if price_val >= 999999.0:
+                                    price_val = extract_price_near(item_body)
+                            except Exception:
+                                pass
+
+                        gem_str = ", ".join(matched)
+                        if matched and "Reflection's Shade" not in gem_str:
+                            found.append((price_val, variant, gem_str, item_url, p_num))
+
+                except Exception as e:
+                    last_err = str(e)[:120]
+                    continue
+
+            browser.close()
+    except Exception as e:
+        last_err = str(e)[:120]
 
     elapsed = int(time.time() - start_time)
 
     if not found:
+        err_note = f"\nجزئیات: <code>{last_err}</code>" if (scanned_pages == 0 and last_err) else ""
         send_telegram(
             f"ℹ️ اسکن انجام شد (<b>{scanned_pages}</b> صفحه و <b>{deep_checked_items}</b> آیتم ارزان به‌طور عمیق در {elapsed} ثانیه چک شد)، "
-            f"اما در این لحظه جم غیرپیش‌فرض پیدا نشد."
+            f"اما در این لحظه جم غیرپیش‌فرض پیدا نشد.{err_note}"
         )
         return
 
