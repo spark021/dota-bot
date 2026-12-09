@@ -92,6 +92,17 @@ def detect_variant_strict(text):
             return label
     return "Standard"
 
+def find_valuable_gems_in_text(text):
+    matched = []
+    for g in sorted(VALUABLE_GEMS, key=len, reverse=True):
+        if g.lower() == "reflection's shade":
+            continue
+        pattern = r"(?<!\w)" + re.escape(g) + r"(?!\w)"
+        if re.search(pattern, text, re.IGNORECASE):
+            if g not in matched:
+                matched.append(g)
+    return matched
+
 def normalize_api_price(raw_price, currency="USD"):
     try:
         val = float(raw_price)
@@ -135,7 +146,7 @@ def fetch_api_listings():
                 cur = payload.get("currency", "USD") if isinstance(payload, dict) else "USD"
                 rows = payload.get("data", []) if isinstance(payload, dict) else []
                 if isinstance(rows, list):
-                    for row in rows[:40]:
+                    for row in rows[:45]:
                         if not isinstance(row, dict):
                             continue
                         price_val = normalize_api_price(row.get("price"), cur)
@@ -151,8 +162,7 @@ def fetch_api_listings():
     listings.sort(key=lambda x: x["price"])
     return listings
 
-def extract_prismatic_lines(full_body_text):
-    """تمام خطوط حاوی Prismatic Gem را قبل از بخش‌های پایین صفحه استخراج می‌کند"""
+def extract_gems_from_socket_zone(full_body_text):
     stop_markers = [
         "requests to autopurchase",
         "other fractal horns",
@@ -172,14 +182,16 @@ def extract_prismatic_lines(full_body_text):
             cut_idx = idx
     zone = zone[:cut_idx]
 
-    gems_found = []
-    for ln in zone.splitlines():
-        clean_ln = " ".join(ln.split()).strip()
-        if "prismatic gem" in clean_ln.lower():
-            gem_name = re.sub(r"\s*prismatic\s*gem\s*$", "", clean_ln, flags=re.IGNORECASE).strip()
-            if gem_name and gem_name not in gems_found:
-                gems_found.append(gem_name)
-    return gems_found
+    lines = [ln.strip() for ln in zone.splitlines() if ln.strip()]
+    socket_lines = []
+    for i, ln in enumerate(lines):
+        if re.search(r"prismatic\s*gem|empty\s*socket|socket|gem", ln, re.IGNORECASE):
+            start = max(0, i - 1)
+            end = min(len(lines), i + 2)
+            socket_lines.extend(lines[start:end])
+
+    target_text = "\n".join(socket_lines) if socket_lines else "\n".join(lines[-30:])
+    return find_valuable_gems_in_text(target_text)
 
 def scan_market():
     start_time = time.time()
@@ -189,12 +201,19 @@ def scan_market():
     raw_candidates = []
     checked_count = 0
 
+    floor_by_variant = {}
+    for item in api_listings:
+        v = item["variant"]
+        if item["price"] < 999999.0:
+            if v not in floor_by_variant or item["price"] < floor_by_variant[v]:
+                floor_by_variant[v] = item["price"]
+
     targets = []
     per_variant_count = {}
     for item in api_listings:
         v = item["variant"]
         per_variant_count[v] = per_variant_count.get(v, 0) + 1
-        if per_variant_count[v] <= 30:
+        if per_variant_count[v] <= 35:
             targets.append(item)
 
     try:
@@ -219,7 +238,7 @@ def scan_market():
                     page.wait_for_timeout(400)
                     checked_count += 1
                     body_text = page.inner_text("body")
-                    gems = extract_prismatic_lines(body_text)
+                    gems = extract_gems_from_socket_zone(body_text)
                     for g in gems:
                         raw_candidates.append((item["price"], item["variant"], g, item["url"]))
                 except Exception:
@@ -229,29 +248,40 @@ def scan_market():
     except Exception:
         pass
 
+    # نگه‌داشتن فقط ارزان‌ترین قیمت برای هر ترکیب (جم + مدل)
     cheapest_by_key = {}
     for price_val, variant, gem_name, item_url in raw_candidates:
         key = (gem_name.lower(), variant.lower())
         if key not in cheapest_by_key or price_val < cheapest_by_key[key][0]:
             cheapest_by_key[key] = (price_val, variant, gem_name, item_url)
 
-    found = sorted(cheapest_by_key.values(), key=lambda x: x[0])
+    def sort_key(item):
+        price_val, _, gem_str, _ = item
+        is_top = 0 if gem_str.lower() in PRIORITY_GEMS else 1
+        return (is_top, price_val)
+
+    found = sorted(cheapest_by_key.values(), key=sort_key)
     elapsed = int(time.time() - start_time)
+    api_status = "فعال" if MARKET_API_KEY else "غیرفعال"
 
     if not found:
-        send_telegram(
-            f"ℹ️ اسکن انجام شد (<b>{len(api_listings)}</b> آگهی از API، <b>{checked_count}</b> آیتم بررسی‌شده در {elapsed} ثانیه)، "
-            f"اما هیچ عبارت <code>Prismatic Gem</code> در بخش آیتم پیدا نشد."
+        floor_lines = "\n".join([f"• {v}: <code>${p}</code>" for v, p in sorted(floor_by_variant.items())])
+        msg = (
+            f"ℹ️ اسکن انجام شد (<b>{len(api_listings)}</b> آگهی از API، <b>{checked_count}</b> آیتم بررسی‌شده در {elapsed} ثانیه | API: {api_status})، "
+            f"اما جم باارزشی در محدوده بررسی‌شده پیدا نشد."
         )
+        if floor_lines:
+            msg += f"\n\n📉 <b>ارزان‌ترین قیمت هر مدل در API:</b>\n{floor_lines}"
+        send_telegram(msg)
         return
 
-    lines = [f"💎 <b>جم‌های پیدا‌شده ({len(found)} ترکیب):</b>\n"]
+    lines = [f"💎 <b>ارزان‌ترین جم‌های باارزش ({len(found)} مورد | API: {api_status}):</b>\n"]
     for idx, (price, variant, gem, link) in enumerate(found, 1):
-        is_val = any(vg.lower() in gem.lower() for vg in VALUABLE_GEMS)
-        badge = "⭐ " if is_val else ""
+        p_str = f"${price}" if price < 999999.0 else "نامشخص"
+        badge = "⭐ " if gem.lower() in PRIORITY_GEMS else ""
         lines.append(
-            f"{idx}. {badge}<b>{gem}</b> [{variant}] — <code>${price}</code>\n"
-            f"🔗 <a href='{link}'>مشاهده آیتم</a>\n"
+            f"{idx}. {badge}<b>{gem}</b> [{variant}] — قیمت: <code>{p_str}</code>\n"
+            f"🔗 <a href='{link}'>خرید سریع</a>\n"
         )
 
     send_telegram("\n".join(lines))
