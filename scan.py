@@ -37,10 +37,17 @@ VALUABLE_GEMS = [
     "Creator's Purple",
     "Creator's Orange",
     "Creator's Pink",
-    "Dredge Earth"
+    "Dredge Earth",
 ]
 
-PRIORITY_GEMS = {"creator's light", "rubiline", "plushy shag", "cursed black", "explosive burst", "legacy"}
+PRIORITY_GEMS = {
+    "creator's light",
+    "rubiline",
+    "plushy shag",
+    "cursed black",
+    "explosive burst",
+    "legacy",
+}
 
 VARIANTS = [
     ("Autographed", re.compile(r"autographed\s+fractal\s+horns\s+of\s+inner\s+abysm", re.IGNORECASE)),
@@ -63,6 +70,7 @@ PER_VARIANT_LIMIT = {
     "Exalted": 60,
 }
 
+
 def send_telegram(text):
     if not BOT_TOKEN or not CHAT_ID:
         return
@@ -74,7 +82,7 @@ def send_telegram(text):
                 url,
                 data={
                     "chat_id": CHAT_ID,
-                    "text": clean_text[i:i+4000],
+                    "text": clean_text[i:i + 4000],
                     "parse_mode": "HTML",
                     "disable_web_page_preview": True,
                 },
@@ -85,7 +93,7 @@ def send_telegram(text):
                     url,
                     data={
                         "chat_id": CHAT_ID,
-                        "text": clean_text[i:i+4000],
+                        "text": clean_text[i:i + 4000],
                         "disable_web_page_preview": True,
                     },
                     timeout=15,
@@ -93,22 +101,13 @@ def send_telegram(text):
         except Exception:
             pass
 
+
 def detect_variant_strict(text):
     for label, pattern in VARIANTS:
         if pattern.search(text):
             return label
     return "Standard"
 
-def find_valuable_gems_in_text(text):
-    matched = []
-    for g in sorted(VALUABLE_GEMS, key=len, reverse=True):
-        if g.lower() == "reflection's shade":
-            continue
-        pattern = r"(?<!\w)" + re.escape(g) + r"(?!\w)"
-        if re.search(pattern, text, re.IGNORECASE):
-            if g not in matched:
-                matched.append(g)
-    return matched
 
 def normalize_api_price(raw_price, currency="USD"):
     try:
@@ -126,12 +125,14 @@ def normalize_api_price(raw_price, currency="USD"):
     except Exception:
         return 999999.0
 
+
 def build_item_url(row, hash_name):
     cls = row.get("class")
     inst = row.get("instance")
     if cls and inst:
         return f"https://market.dota2.net/en/item/{cls}-{inst}-{quote(hash_name)}/"
     return f"https://market.dota2.net/en/?search={quote(hash_name)}&sd=asc"
+
 
 def fetch_api_listings():
     listings = []
@@ -169,36 +170,49 @@ def fetch_api_listings():
     listings.sort(key=lambda x: x["price"])
     return listings
 
-def extract_gems_from_socket_zone(full_body_text):
-    stop_markers = [
-        "requests to autopurchase",
-        "other fractal horns",
-        "on the marketplace",
+
+def extract_valuable_gems_from_page(full_body_text):
+    """
+    بخش پایین صفحه (Purchase history / Similar items / Recommended / Other items) را جدا می‌کند
+    و جم‌های باارزش را به صورت دقیق و تمیز پیدا می‌کند.
+    """
+    cut_markers = [
         "purchase history",
         "similar items",
         "recommended",
         "other items",
-        "chat",
+        "история покупок",
+        "похожие",
     ]
-    zone = full_body_text
-    lower_zone = zone.lower()
-    cut_idx = len(zone)
-    for marker in stop_markers:
-        idx = lower_zone.find(marker)
-        if 50 < idx < cut_idx:
+    text = full_body_text
+    lower_text = text.lower()
+    cut_idx = len(text)
+    for marker in cut_markers:
+        idx = lower_text.find(marker)
+        if 80 < idx < cut_idx:
             cut_idx = idx
-    zone = zone[:cut_idx]
+    text = text[:cut_idx]
 
-    lines = [ln.strip() for ln in zone.splitlines() if ln.strip()]
-    socket_lines = []
-    for i, ln in enumerate(lines):
-        if re.search(r"prismatic\s*gem|empty\s*socket|socket|gem", ln, re.IGNORECASE):
-            start = max(0, i - 1)
-            end = min(len(lines), i + 2)
-            socket_lines.extend(lines[start:end])
+    # خطوطی که شبیه پیام چت یا خطای سیستمی هستند را حذف می‌کنیم
+    filtered_lines = []
+    for ln in text.splitlines():
+        clean = " ".join(ln.split()).strip()
+        if not clean:
+            continue
+        if re.match(r"^[A-Za-z0-9_.-]{2,25}:\s+", clean):
+            continue
+        filtered_lines.append(clean)
 
-    target_text = "\n".join(socket_lines) if socket_lines else "\n".join(lines[-30:])
-    return find_valuable_gems_in_text(target_text)
+    cleaned_text = "\n".join(filtered_lines)
+
+    matched = []
+    for gem in sorted(VALUABLE_GEMS, key=len, reverse=True):
+        pattern = r"(?<!\w)" + re.escape(gem) + r"(?!\w)"
+        if re.search(pattern, cleaned_text, re.IGNORECASE):
+            if gem not in matched:
+                matched.append(gem)
+    return matched
+
 
 def scan_market():
     start_time = time.time()
@@ -229,27 +243,27 @@ def scan_market():
         with sync_playwright() as p:
             browser = p.chromium.launch(
                 headless=True,
-                args=["--no-sandbox", "--disable-blink-features=AutomationControlled"]
+                args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
             )
             context = browser.new_context(
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
                 viewport={"width": 1366, "height": 900},
-                locale="en-US"
+                locale="en-US",
             )
             page = context.new_page()
-            page.set_default_timeout(9000)
+            page.set_default_timeout(10000)
 
             for item in targets:
                 if time.time() - start_time > max_runtime_sec:
                     break
                 try:
-                    page.goto(item["url"], wait_until="domcontentloaded", timeout=7000)
-                    page.wait_for_timeout(200)
+                    page.goto(item["url"], wait_until="domcontentloaded", timeout=8000)
+                    page.wait_for_timeout(350)
                     checked_count += 1
                     v = item["variant"]
                     checked_by_variant[v] = checked_by_variant.get(v, 0) + 1
                     body_text = page.inner_text("body")
-                    gems = extract_gems_from_socket_zone(body_text)
+                    gems = extract_valuable_gems_from_page(body_text)
                     for g in gems:
                         raw_candidates.append((item["price"], v, g, item["url"]))
                 except Exception:
@@ -298,6 +312,7 @@ def scan_market():
         )
 
     send_telegram("\n".join(lines))
+
 
 if __name__ == "__main__":
     scan_market()
