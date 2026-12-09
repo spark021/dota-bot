@@ -9,7 +9,6 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
 
-# جم‌های باارزش و پرطرفدار (بدون Reflection's Shade و بدون کلمات ناقص)
 VALUABLE_GEMS = [
     "Creator's Light",
     "Rubiline",
@@ -85,14 +84,25 @@ def detect_variant_strict(text):
             return label
     return None
 
-def find_gems_in_text(text):
+def find_gems_in_socket_context(text):
+    """فقط جم‌هایی را پیدا می‌کند که در متنِ مرتبط با Prismatic / Gem / Socket / Color آمده‌اند"""
     matched = []
-    # مرتب‌سازی بر اساس طول نام (از بلندتر به کوتاه‌تر) تا نام‌های کامل اولویت داشته باشند
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    relevant_chunks = []
+
+    for idx, ln in enumerate(lines):
+        if re.search(r"prismatic|gem|socket|ethereal|color", ln, re.IGNORECASE):
+            start = max(0, idx - 1)
+            end = min(len(lines), idx + 3)
+            relevant_chunks.append(" ".join(lines[start:end]))
+
+    search_pool = "\n".join(relevant_chunks) if relevant_chunks else text[:1200]
+
     for g in sorted(VALUABLE_GEMS, key=len, reverse=True):
         if g.lower() == "reflection's shade":
             continue
         pattern = r"(?<!\w)" + re.escape(g) + r"(?!\w)"
-        if re.search(pattern, text, re.IGNORECASE):
+        if re.search(pattern, search_pool, re.IGNORECASE):
             if g not in matched:
                 matched.append(g)
     return matched
@@ -133,7 +143,7 @@ def fetch_api_offers():
                         link = f"https://market.dota2.net/en/?search={requests.utils.quote(h_name)}&sd=asc"
                         if item_id:
                             link = f"https://market.dota2.net/en/item/{item_id}-{requests.utils.quote(h_name)}/"
-                        gems = find_gems_in_text(str(row))
+                        gems = find_gems_in_socket_context(str(row))
                         if gems:
                             api_items.append((p_float, variant, gems, link, 0))
         except Exception:
@@ -148,18 +158,31 @@ def extract_item_price_and_gems(full_body_text):
         if idx > 100:
             top_section = top_section[:idx]
 
-    focused_text = top_section[:3500]
+    focused_text = top_section[:2800]
+
+    # تلاش برای یافتن قیمت نزدیک به نمادهای ارز یا عبارت خرید
     price_val = 999999.0
-    for m in re.finditer(r'(?:^|[^\d.])(\d{1,4}(?:[.,]\d{1,3})?)(?:[^\d.]|$)', focused_text):
+    currency_match = re.search(r'(?:[$€₽]|USD|EUR|RUB)\s*(\d{1,4}(?:[.,]\d{1,3})?)|(\d{1,4}(?:[.,]\d{1,3})?)\s*(?:[$€₽]|USD|EUR|RUB)', focused_text, re.IGNORECASE)
+    if currency_match:
+        raw_num = currency_match.group(1) or currency_match.group(2)
         try:
-            val = float(m.group(1).replace(",", "."))
+            val = float(raw_num.replace(",", "."))
             if 5.0 <= val <= 5000.0:
                 price_val = val
-                break
         except ValueError:
-            continue
+            pass
 
-    matched = find_gems_in_text(focused_text)
+    if price_val >= 999999.0:
+        for m in re.finditer(r'(?:^|[^\d.])(\d{1,4}(?:[.,]\d{1,3})?)(?:[^\d.]|$)', focused_text):
+            try:
+                val = float(m.group(1).replace(",", "."))
+                if 15.0 <= val <= 5000.0:
+                    price_val = val
+                    break
+            except ValueError:
+                continue
+
+    matched = find_gems_in_socket_context(focused_text)
     return price_val, matched
 
 def scan_market():
@@ -193,7 +216,7 @@ def scan_market():
 
                 try:
                     url = f"https://market.dota2.net/en/?p={p_num}&search=Fractal%20Horns%20of%20Inner%20Abysm&sd=asc"
-                    resp = page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                    page.goto(url, wait_until="domcontentloaded", timeout=20000)
                     page.wait_for_timeout(1600)
 
                     html = page.content()
@@ -247,19 +270,18 @@ def scan_market():
     except Exception:
         pass
 
-    # حذف جم‌های نویز ثابت، ولی جم‌های مهم و باارزش را هرگز به عنوان نویز حذف نکن
+    # حذف جم‌هایی که در بیش از ۴۰٪ آیتم‌ها تکرار شده‌اند (حذف نویزِ ثابت صفحه)
     gem_freq = {}
     for _, _, gems_list, _, _ in raw_candidates:
         for g in gems_list:
             gem_freq[g] = gem_freq.get(g, 0) + 1
 
     noise_gems = set()
-    if len(raw_candidates) >= 8:
+    if len(raw_candidates) >= 5:
         for g, cnt in gem_freq.items():
-            if g.lower() not in PRIORITY_GEMS and (cnt / len(raw_candidates)) > 0.65:
+            if (cnt / len(raw_candidates)) > 0.40:
                 noise_gems.add(g)
 
-    # نگه‌داشتن فقط ارزان‌ترین مورد برای هر ترکیب (جم + مدل)
     cheapest_by_key = {}
     for price_val, variant, gems_list, item_url, p_num in raw_candidates:
         clean_gems = [g for g in gems_list if g not in noise_gems]
@@ -270,7 +292,6 @@ def scan_market():
         if key not in cheapest_by_key or price_val < cheapest_by_key[key][0]:
             cheapest_by_key[key] = (price_val, variant, gem_str, item_url, p_num)
 
-    # اولویت دادن به جم‌های ویژه (مثل Creator's Light، Rubiline، Plushy Shag) و سپس مرتب‌سازی بر اساس قیمت
     def sort_key(item):
         price_val, _, gem_str, _, _ = item
         is_top = 0 if any(pg in gem_str.lower() for pg in PRIORITY_GEMS) else 1
