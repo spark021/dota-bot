@@ -146,7 +146,7 @@ def fetch_api_listings():
                 cur = payload.get("currency", "USD") if isinstance(payload, dict) else "USD"
                 rows = payload.get("data", []) if isinstance(payload, dict) else []
                 if isinstance(rows, list):
-                    for row in rows[:35]:
+                    for row in rows[:40]:
                         if not isinstance(row, dict):
                             continue
                         price_val = normalize_api_price(row.get("price"), cur)
@@ -163,16 +163,38 @@ def fetch_api_listings():
     listings.sort(key=lambda x: x["price"])
     return listings
 
-def extract_gems_from_page_text(full_body_text):
-    cut_markers = ["Similar items", "Recommended", "Other items", "Похожие", "Рекомендуемые", "Другие лоты"]
-    top_section = full_body_text
-    for marker in cut_markers:
-        idx = top_section.lower().find(marker.lower())
-        if idx > 100:
-            top_section = top_section[:idx]
+def extract_gems_from_socket_zone(full_body_text):
+    """فقط محدوده مشخصات/سوکت خود آیتم (قبل از Requests to autopurchase / Other / Purchase history / CHAT) را بررسی می‌کند"""
+    stop_markers = [
+        "requests to autopurchase",
+        "other fractal horns",
+        "on the marketplace",
+        "purchase history",
+        "similar items",
+        "recommended",
+        "other items",
+        "chat",
+    ]
+    zone = full_body_text
+    lower_zone = zone.lower()
+    cut_idx = len(zone)
+    for marker in stop_markers:
+        idx = lower_zone.find(marker)
+        if 50 < idx < cut_idx:
+            cut_idx = idx
+    zone = zone[:cut_idx]
 
-    focused_text = top_section[:3000]
-    return find_gems_in_text(focused_text)
+    # تمرکز روی بخش میانی/مشخصات آیتم و سوکت‌ها
+    lines = [ln.strip() for ln in zone.splitlines() if ln.strip()]
+    socket_lines = []
+    for i, ln in enumerate(lines):
+        if re.search(r"prismatic\s*gem|empty\s*socket|socket|gem", ln, re.IGNORECASE):
+            start = max(0, i - 1)
+            end = min(len(lines), i + 2)
+            socket_lines.extend(lines[start:end])
+
+    target_text = "\n".join(socket_lines) if socket_lines else "\n".join(lines[-25:])
+    return find_gems_in_text(target_text)
 
 def scan_market():
     start_time = time.time()
@@ -182,19 +204,19 @@ def scan_market():
     raw_candidates = []
     checked_count = 0
 
-    # ابتدا اگر در خود داده API اسم جمی آمده بود ثبت می‌کنیم
+    floor_by_variant = {}
     for item in api_listings:
-        direct_gems = find_gems_in_text(item["raw"])
-        if direct_gems:
-            raw_candidates.append((item["price"], item["variant"], direct_gems, item["url"]))
+        v = item["variant"]
+        if item["price"] < 999999.0:
+            if v not in floor_by_variant or item["price"] < floor_by_variant[v]:
+                floor_by_variant[v] = item["price"]
 
-    # سپس روی ارزان‌ترین آگهی‌های هر مدل در API، صفحه آیتم را بررسی می‌کنیم تا جم‌های داخل سوکت در بیایند
     targets = []
     per_variant_count = {}
     for item in api_listings:
         v = item["variant"]
         per_variant_count[v] = per_variant_count.get(v, 0) + 1
-        if per_variant_count[v] <= 18:
+        if per_variant_count[v] <= 30:
             targets.append(item)
 
     try:
@@ -216,10 +238,10 @@ def scan_market():
                     break
                 try:
                     page.goto(item["url"], wait_until="domcontentloaded", timeout=9000)
-                    page.wait_for_timeout(450)
+                    page.wait_for_timeout(400)
                     checked_count += 1
                     body_text = page.inner_text("body")
-                    gems = extract_gems_from_page_text(body_text)
+                    gems = extract_gems_from_socket_zone(body_text)
                     if gems:
                         raw_candidates.append((item["price"], item["variant"], gems, item["url"]))
                 except Exception:
@@ -229,28 +251,12 @@ def scan_market():
     except Exception:
         pass
 
-    # حذف جم‌های نویز ثابت که در بیش از ۴۰٪ موارد تکرار شده‌اند
-    gem_freq = {}
-    for _, _, gems_list, _ in raw_candidates:
-        for g in gems_list:
-            gem_freq[g] = gem_freq.get(g, 0) + 1
-
-    noise_gems = set()
-    if len(raw_candidates) >= 5:
-        for g, cnt in gem_freq.items():
-            if (cnt / len(raw_candidates)) > 0.40:
-                noise_gems.add(g)
-
-    # نگه‌داشتن فقط ارزان‌ترین مورد برای هر ترکیب (جم + مدل)
     cheapest_by_key = {}
     for price_val, variant, gems_list, item_url in raw_candidates:
-        clean_gems = [g for g in gems_list if g not in noise_gems]
-        if not clean_gems:
-            continue
-        gem_str = ", ".join(clean_gems)
-        key = (gem_str.lower(), variant.lower())
-        if key not in cheapest_by_key or price_val < cheapest_by_key[key][0]:
-            cheapest_by_key[key] = (price_val, variant, gem_str, item_url)
+        for g in gems_list:
+            key = (g.lower(), variant.lower())
+            if key not in cheapest_by_key or price_val < cheapest_by_key[key][0]:
+                cheapest_by_key[key] = (price_val, variant, g, item_url)
 
     def sort_key(item):
         price_val, _, gem_str, _ = item
@@ -262,10 +268,14 @@ def scan_market():
     api_status = "فعال" if MARKET_API_KEY else "غیرفعال"
 
     if not found:
-        send_telegram(
+        floor_lines = "\n".join([f"• {v}: <code>${p}</code>" for v, p in sorted(floor_by_variant.items())])
+        msg = (
             f"ℹ️ اسکن انجام شد (<b>{len(api_listings)}</b> آگهی از API، <b>{checked_count}</b> آیتم بررسی‌شده در {elapsed} ثانیه | API: {api_status})، "
-            f"اما جم باارزشی پیدا نشد."
+            f"اما جم باارزشی در بخش سوکت آیتم‌ها پیدا نشد."
         )
+        if floor_lines:
+            msg += f"\n\n📉 <b>ارزان‌ترین قیمت هر مدل در API:</b>\n{floor_lines}"
+        send_telegram(msg)
         return
 
     lines = [f"💎 <b>ارزان‌ترین جم‌های باارزش ({len(found)} مورد | API: {api_status}):</b>\n"]
