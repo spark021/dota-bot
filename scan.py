@@ -53,32 +53,43 @@ def detect_variant_strict(url_or_title):
             return label
     return None
 
-def extract_price_near(text):
-    m = re.search(r'(?:^|[^\d.])(\d{1,4}(?:[.,]\d{1,3})?)(?:[^\d.]|$)', text)
-    if m:
+def extract_item_price_and_gems(full_body_text):
+    # برش متن قبل از بخش آیتم‌های پیشنهادی/مشابه تا جم‌های آیتم‌های کناری قاطی نشوند
+    cut_markers = ["Similar items", "Recommended", "Other items", "Похожие", "Рекомендуемые", "Другие лоты"]
+    top_section = full_body_text
+    for marker in cut_markers:
+        idx = top_section.lower().find(marker.lower())
+        if idx > 100:
+            top_section = top_section[:idx]
+
+    # محدود کردن به ۲۵۰۰ کاراکتر اول صفحه که مشخصات خود آیتم و قیمت آن قرار دارد
+    focused_text = top_section[:2500]
+
+    # استخراج قیمت اصلی آیتم
+    price_val = 999999.0
+    for m in re.finditer(r'(?:^|[^\d.])(\d{1,4}(?:[.,]\d{1,3})?)(?:[^\d.]|$)', focused_text):
         try:
             val = float(m.group(1).replace(",", "."))
-            if 1.0 <= val <= 5000.0:
-                return val
+            if 10.0 <= val <= 5000.0:
+                price_val = val
+                break
         except ValueError:
-            pass
-    return 999999.0
+            continue
 
-def find_gems_in_text(text):
     matched = []
     for g in REAL_GEMS:
-        if re.search(re.escape(g), text, re.IGNORECASE):
+        if re.search(re.escape(g), focused_text, re.IGNORECASE):
             if g not in matched:
                 matched.append(g)
-    return matched
+
+    return price_val, matched
 
 def scan_market():
     start_time = time.time()
-    max_runtime_sec = 75  # سقف سریع ۷۵ ثانیه‌ای
+    max_runtime_sec = 85
 
-    found = []
+    raw_found = []
     seen_links = set()
-    seen_entries = set()
     scanned_pages = 0
     deep_checked_items = 0
     empty_pages_streak = 0
@@ -130,40 +141,25 @@ def scan_market():
                     empty_pages_streak = 0
                     scanned_pages += 1
 
-                    # محدود کردن آیتم‌های بررسی‌شده در هر صفحه برای سرعت بالا
-                    for item_url, a_tag, var_from_link in page_items[:25]:
+                    for item_url, a_tag, var_from_link in page_items[:30]:
                         if time.time() - start_time > max_runtime_sec:
                             break
 
-                        parent = a_tag.parent
-                        for _ in range(2):
-                            if parent and parent.parent:
-                                parent = parent.parent
-                        card_text = parent.get_text(" | ", strip=True) if parent else a_tag.get_text(" ", strip=True)
-
                         variant = var_from_link or "Standard"
-                        price_val = extract_price_near(card_text)
-                        matched = find_gems_in_text(card_text)
-
-                        # برای ارزان‌ترین‌ها (صفحه ۱ و ۲) یا موارد دارای نشانه جم، صفحه آیتم را سریع بخوان
+                        card_text = a_tag.get_text(" ", strip=True)
                         hint_in_card = bool(re.search(r"prismatic|gem|socket|paint", card_text, re.IGNORECASE))
-                        if not matched and (p_num <= 2 or hint_in_card):
+
+                        if p_num <= 2 or hint_in_card:
                             try:
                                 page.goto(item_url, wait_until="domcontentloaded", timeout=7000)
-                                page.wait_for_timeout(400)
+                                page.wait_for_timeout(450)
                                 deep_checked_items += 1
                                 item_text = page.inner_text("body")
-                                matched = find_gems_in_text(item_text)
-                                if price_val >= 999999.0:
-                                    price_val = extract_price_near(item_text)
+                                price_val, matched = extract_item_price_and_gems(item_text)
+                                if matched:
+                                    raw_found.append((price_val, variant, matched, item_url, p_num))
                             except Exception:
                                 pass
-
-                        gem_str = ", ".join(matched)
-                        entry_key = (item_url, gem_str, round(price_val, 3))
-                        if matched and "Reflection's Shade" not in gem_str and entry_key not in seen_entries:
-                            seen_entries.add(entry_key)
-                            found.append((price_val, variant, gem_str, item_url, p_num))
 
                 except Exception:
                     continue
@@ -172,17 +168,36 @@ def scan_market():
     except Exception:
         pass
 
+    # حذف جم‌های نویز ثابت که در بیش از ۴۰٪ آیتم‌های بررسی‌شده تکرار شده‌اند (مثل آیتم‌های تبلیغاتی ثابت سایت)
+    gem_freq = {}
+    for _, _, gems_list, _, _ in raw_found:
+        for g in gems_list:
+            gem_freq[g] = gem_freq.get(g, 0) + 1
+
+    noise_gems = set()
+    if len(raw_found) >= 5:
+        for g, cnt in gem_freq.items():
+            if cnt / len(raw_found) > 0.45:
+                noise_gems.add(g)
+
+    found = []
+    for price_val, variant, gems_list, item_url, p_num in raw_found:
+        clean_gems = [g for g in gems_list if g not in noise_gems]
+        gem_str = ", ".join(clean_gems)
+        if clean_gems and "Reflection's Shade" not in gem_str:
+            found.append((price_val, variant, gem_str, item_url, p_num))
+
     elapsed = int(time.time() - start_time)
 
     if not found:
         send_telegram(
             f"ℹ️ اسکن انجام شد (<b>{scanned_pages}</b> صفحه و <b>{deep_checked_items}</b> آیتم در {elapsed} ثانیه چک شد)، "
-            f"اما در این لحظه جم غیرپیش‌فرض پیدا نشد."
+            f"اما جم غیرپیش‌فرض پیدا نشد."
         )
         return
 
     found.sort(key=lambda x: x[0])
-    lines = [f"🔥 <b>جم‌های پیدا شده — مرتب از ارزان‌ترین ({len(found)} مورد):</b>\n"]
+    lines = [f"🔥 <b>جم‌های واقعی پیدا شده — مرتب از ارزان‌ترین ({len(found)} مورد):</b>\n"]
     for idx, (price, variant, gem, link, p_num) in enumerate(found, 1):
         p_str = f"{price}" if price < 999999.0 else "نامشخص"
         lines.append(
