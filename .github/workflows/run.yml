@@ -1,7 +1,7 @@
 name: Scan Dota Market
 on:
   schedule:
-    - cron: '0 * * * *'
+    - cron: '0 * * * *' # Runs every hour
   workflow_dispatch:
 
 jobs:
@@ -17,4 +17,5 @@ jobs:
       - env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
+          MARKET_API_KEY: ${{ secrets.MARKET_API_KEY }}
         run: python scan.py
