@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import requests
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
@@ -30,18 +31,21 @@ def send_telegram(text):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     clean_text = text if (text and text.strip()) else "ℹ️ اسکن تمام شد."
     for i in range(0, len(clean_text), 4000):
-        resp = requests.post(url, data={
-            "chat_id": CHAT_ID,
-            "text": clean_text[i:i+4000],
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True
-        }, timeout=20)
-        if resp.status_code != 200:
-            requests.post(url, data={
+        try:
+            resp = requests.post(url, data={
                 "chat_id": CHAT_ID,
                 "text": clean_text[i:i+4000],
+                "parse_mode": "HTML",
                 "disable_web_page_preview": True
-            }, timeout=20)
+            }, timeout=15)
+            if resp.status_code != 200:
+                requests.post(url, data={
+                    "chat_id": CHAT_ID,
+                    "text": clean_text[i:i+4000],
+                    "disable_web_page_preview": True
+                }, timeout=15)
+        except Exception:
+            pass
 
 def detect_variant(text):
     for label, pattern in VARIANTS:
@@ -61,10 +65,13 @@ def extract_price_near(text):
     return 999999.0
 
 def scan_market():
+    start_time = time.time()
+    max_runtime_sec = 120  # حداکثر ۲ دقیقه کل زمان اجرا
+
     found = []
     seen_links = set()
     scanned_pages = 0
-    max_pages = 60
+    max_pages = 40
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -77,17 +84,20 @@ def scan_market():
             locale="en-US"
         )
         page = context.new_page()
+        page.set_default_timeout(15000)
 
         for p_num in range(1, max_pages + 1):
+            if time.time() - start_time > max_runtime_sec:
+                break
+
             try:
                 url = f"https://market.dota2.net/en/?p={p_num}&search=Fractal%20Horns%20of%20Inner%20Abysm&sd=asc"
-                page.goto(url, wait_until="domcontentloaded", timeout=35000)
-                page.wait_for_timeout(3500)
+                page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                page.wait_for_timeout(2000)
 
                 html = page.content()
                 soup = BeautifulSoup(html, "html.parser")
 
-                # پیدا کردن همه لینک‌های مربوط به هر مدل از Fractal Horns of Inner Abysm
                 page_items = []
                 for a in soup.find_all("a", href=True):
                     href = a["href"].strip()
@@ -99,7 +109,6 @@ def scan_market():
                             seen_links.add(full_url)
                             page_items.append((full_url, a))
 
-                # اگر در این صفحه هیچ آیتم مرتبطی نبود، یعنی به انتهای صفحات رسیده‌ایم
                 if not page_items:
                     break
 
@@ -121,24 +130,6 @@ def scan_market():
                             if g not in matched:
                                 matched.append(g)
 
-                    # اگر در کارت نام جم دیده نشد، داخل صفحه اختصاصی خود آیتم را هم چک کن
-                    if not matched:
-                        try:
-                            page.goto(item_url, wait_until="domcontentloaded", timeout=25000)
-                            page.wait_for_timeout(1200)
-                            item_body = page.inner_text("body")
-                            v2 = detect_variant(item_body)
-                            if v2:
-                                variant = v2
-                            if price_val >= 999999.0:
-                                price_val = extract_price_near(item_body)
-                            for g in REAL_GEMS:
-                                if re.search(re.escape(g), item_body, re.IGNORECASE):
-                                    if g not in matched:
-                                        matched.append(g)
-                        except Exception:
-                            pass
-
                     gem_str = ", ".join(matched)
                     if matched and "Reflection's Shade" not in gem_str:
                         found.append((price_val, variant, gem_str, item_url, p_num))
@@ -150,8 +141,8 @@ def scan_market():
 
     if not found:
         send_telegram(
-            f"ℹ️ اسکن پویا انجام شد (<b>{scanned_pages}</b> صفحه بررسی شد؛ همه مدل‌های "
-            f"Standard / Inscribed / Exalted / Autographed چک شدند)، اما جم غیرپیش‌فرض پیدا نشد."
+            f"ℹ️ اسکن سریع انجام شد (<b>{scanned_pages}</b> صفحه در {int(time.time() - start_time)} ثانیه بررسی شد)، "
+            f"اما جم غیرپیش‌فرض در این اسکن دیده نشد."
         )
         return
 
@@ -168,3 +159,4 @@ def scan_market():
 
 if __name__ == "__main__":
     scan_market()
+
