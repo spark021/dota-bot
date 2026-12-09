@@ -1,9 +1,53 @@
 import os
+import re
+import time
 import requests
+from urllib.parse import quote
+from playwright.sync_api import sync_playwright
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
+
+VALUABLE_GEMS = [
+    "Creator's Light",
+    "Rubiline",
+    "Plushy Shag",
+    "Explosive Burst",
+    "Cursed Black",
+    "Deep Green",
+    "Dungeon Doom",
+    "Brusque Britches Beige",
+    "Unhallowed Ground",
+    "Ships in the Night",
+    "Miasmatic Grey",
+    "Plague Grey",
+    "Crystalline Blue",
+    "Earth Green",
+    "Tnim S'nnam",
+    "Legacy",
+    "Verdant Green",
+    "Sea Green",
+    "Summer Warmth",
+    "Champion's Green",
+    "Blossom Red",
+    "Creator's Red",
+    "Creator's Blue",
+    "Creator's Gold",
+    "Creator's Purple",
+    "Creator's Orange",
+    "Creator's Pink",
+    "Dredge Earth"
+]
+
+PRIORITY_GEMS = {"creator's light", "rubiline", "plushy shag", "cursed black", "explosive burst", "legacy"}
+
+VARIANTS = [
+    ("Autographed", re.compile(r"autographed\s+fractal\s+horns\s+of\s+inner\s+abysm", re.IGNORECASE)),
+    ("Inscribed", re.compile(r"inscribed\s+fractal\s+horns\s+of\s+inner\s+abysm", re.IGNORECASE)),
+    ("Exalted", re.compile(r"exalted\s+fractal\s+horns\s+of\s+inner\s+abysm", re.IGNORECASE)),
+    ("Standard", re.compile(r"fractal\s+horns\s+of\s+inner\s+abysm", re.IGNORECASE)),
+]
 
 HASH_NAMES = [
     "Fractal Horns of Inner Abysm",
@@ -16,54 +60,224 @@ def send_telegram(text):
     if not BOT_TOKEN or not CHAT_ID:
         return
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    for i in range(0, len(text), 4000):
+    clean_text = text if (text and text.strip()) else "ℹ️ اسکن تمام شد."
+    for i in range(0, len(clean_text), 4000):
         try:
-            requests.post(
+            resp = requests.post(
                 url,
                 data={
                     "chat_id": CHAT_ID,
-                    "text": text[i:i+4000],
+                    "text": clean_text[i:i+4000],
                     "parse_mode": "HTML",
                     "disable_web_page_preview": True,
                 },
                 timeout=15,
             )
+            if resp.status_code != 200:
+                requests.post(
+                    url,
+                    data={
+                        "chat_id": CHAT_ID,
+                        "text": clean_text[i:i+4000],
+                        "disable_web_page_preview": True,
+                    },
+                    timeout=15,
+                )
         except Exception:
             pass
 
-def test_api():
+def detect_variant_strict(text):
+    for label, pattern in VARIANTS:
+        if pattern.search(text):
+            return label
+    return "Standard"
+
+def find_gems_in_text(text):
+    matched = []
+    for g in sorted(VALUABLE_GEMS, key=len, reverse=True):
+        if g.lower() == "reflection's shade":
+            continue
+        pattern = r"(?<!\w)" + re.escape(g) + r"(?!\w)"
+        if re.search(pattern, text, re.IGNORECASE):
+            if g not in matched:
+                matched.append(g)
+    return matched
+
+def normalize_api_price(raw_price, currency="USD"):
+    try:
+        val = float(raw_price)
+        if val <= 0:
+            return 999999.0
+        cur = str(currency).upper()
+        if cur in ("USD", "EUR"):
+            return round(val / 1000.0, 3)
+        if cur == "RUB":
+            return round(val / 100.0, 3)
+        if val > 5000:
+            return round(val / 1000.0, 3)
+        return round(val, 3)
+    except Exception:
+        return 999999.0
+
+def build_item_url(row, hash_name):
+    cls = row.get("class")
+    inst = row.get("instance")
+    if cls and inst:
+        return f"https://market.dota2.net/en/item/{cls}-{inst}-{quote(hash_name)}/"
+    return f"https://market.dota2.net/en/?search={quote(hash_name)}&sd=asc"
+
+def fetch_api_listings():
+    listings = []
     if not MARKET_API_KEY:
-        send_telegram("⚠️ کلید <code>MARKET_API_KEY</code> در Secrets تنظیم نشده است.")
+        return listings
+
+    headers = {"X-API-KEY": MARKET_API_KEY}
+    for h_name in HASH_NAMES:
+        variant = detect_variant_strict(h_name)
+        try:
+            resp = requests.get(
+                "https://market.dota2.net/api/v2/search-item-by-hash-name-specific",
+                params={"key": MARKET_API_KEY, "hash_name": h_name},
+                headers=headers,
+                timeout=12,
+            )
+            if resp.status_code == 200:
+                payload = resp.json()
+                cur = payload.get("currency", "USD") if isinstance(payload, dict) else "USD"
+                rows = payload.get("data", []) if isinstance(payload, dict) else []
+                if isinstance(rows, list):
+                    for row in rows[:35]:
+                        if not isinstance(row, dict):
+                            continue
+                        price_val = normalize_api_price(row.get("price"), cur)
+                        url = build_item_url(row, h_name)
+                        listings.append({
+                            "price": price_val,
+                            "variant": variant,
+                            "url": url,
+                            "raw": str(row),
+                        })
+        except Exception:
+            continue
+
+    listings.sort(key=lambda x: x["price"])
+    return listings
+
+def extract_gems_from_page_text(full_body_text):
+    cut_markers = ["Similar items", "Recommended", "Other items", "Похожие", "Рекомендуемые", "Другие лоты"]
+    top_section = full_body_text
+    for marker in cut_markers:
+        idx = top_section.lower().find(marker.lower())
+        if idx > 100:
+            top_section = top_section[:idx]
+
+    focused_text = top_section[:3000]
+    return find_gems_in_text(focused_text)
+
+def scan_market():
+    start_time = time.time()
+    max_runtime_sec = 145
+
+    api_listings = fetch_api_listings()
+    raw_candidates = []
+    checked_count = 0
+
+    # ابتدا اگر در خود داده API اسم جمی آمده بود ثبت می‌کنیم
+    for item in api_listings:
+        direct_gems = find_gems_in_text(item["raw"])
+        if direct_gems:
+            raw_candidates.append((item["price"], item["variant"], direct_gems, item["url"]))
+
+    # سپس روی ارزان‌ترین آگهی‌های هر مدل در API، صفحه آیتم را بررسی می‌کنیم تا جم‌های داخل سوکت در بیایند
+    targets = []
+    per_variant_count = {}
+    for item in api_listings:
+        v = item["variant"]
+        per_variant_count[v] = per_variant_count.get(v, 0) + 1
+        if per_variant_count[v] <= 18:
+            targets.append(item)
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-blink-features=AutomationControlled"]
+            )
+            context = browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                viewport={"width": 1366, "height": 900},
+                locale="en-US"
+            )
+            page = context.new_page()
+            page.set_default_timeout(12000)
+
+            for item in targets:
+                if time.time() - start_time > max_runtime_sec:
+                    break
+                try:
+                    page.goto(item["url"], wait_until="domcontentloaded", timeout=9000)
+                    page.wait_for_timeout(450)
+                    checked_count += 1
+                    body_text = page.inner_text("body")
+                    gems = extract_gems_from_page_text(body_text)
+                    if gems:
+                        raw_candidates.append((item["price"], item["variant"], gems, item["url"]))
+                except Exception:
+                    continue
+
+            browser.close()
+    except Exception:
+        pass
+
+    # حذف جم‌های نویز ثابت که در بیش از ۴۰٪ موارد تکرار شده‌اند
+    gem_freq = {}
+    for _, _, gems_list, _ in raw_candidates:
+        for g in gems_list:
+            gem_freq[g] = gem_freq.get(g, 0) + 1
+
+    noise_gems = set()
+    if len(raw_candidates) >= 5:
+        for g, cnt in gem_freq.items():
+            if (cnt / len(raw_candidates)) > 0.40:
+                noise_gems.add(g)
+
+    # نگه‌داشتن فقط ارزان‌ترین مورد برای هر ترکیب (جم + مدل)
+    cheapest_by_key = {}
+    for price_val, variant, gems_list, item_url in raw_candidates:
+        clean_gems = [g for g in gems_list if g not in noise_gems]
+        if not clean_gems:
+            continue
+        gem_str = ", ".join(clean_gems)
+        key = (gem_str.lower(), variant.lower())
+        if key not in cheapest_by_key or price_val < cheapest_by_key[key][0]:
+            cheapest_by_key[key] = (price_val, variant, gem_str, item_url)
+
+    def sort_key(item):
+        price_val, _, gem_str, _ = item
+        is_top = 0 if any(pg in gem_str.lower() for pg in PRIORITY_GEMS) else 1
+        return (is_top, price_val)
+
+    found = sorted(cheapest_by_key.values(), key=sort_key)
+    elapsed = int(time.time() - start_time)
+    api_status = "فعال" if MARKET_API_KEY else "غیرفعال"
+
+    if not found:
+        send_telegram(
+            f"ℹ️ اسکن انجام شد (<b>{len(api_listings)}</b> آگهی از API، <b>{checked_count}</b> آیتم بررسی‌شده در {elapsed} ثانیه | API: {api_status})، "
+            f"اما جم باارزشی پیدا نشد."
+        )
         return
 
-    endpoints = [
-        "https://market.dota2.net/api/v2/search-item-by-hash-name-specific",
-        "https://market.dota2.net/api/v2/search-item-by-hash-name",
-    ]
-    headers = {"X-API-KEY": MARKET_API_KEY, "User-Agent": "Mozilla/5.0"}
+    lines = [f"💎 <b>ارزان‌ترین جم‌های باارزش ({len(found)} مورد | API: {api_status}):</b>\n"]
+    for idx, (price, variant, gem, link) in enumerate(found, 1):
+        p_str = f"${price}" if price < 999999.0 else "نامشخص"
+        badge = "⭐ " if any(pg in gem.lower() for pg in PRIORITY_GEMS) else ""
+        lines.append(
+            f"{idx}. {badge}<b>{gem}</b> [{variant}] — قیمت: <code>{p_str}</code>\n"
+            f"🔗 <a href='{link}'>خرید سریع</a>\n"
+        )
 
-    report = ["🔎 <b>گزارش تست API v2.0:</b>\n"]
-    for h_name in HASH_NAMES[:2]:
-        for ep in endpoints:
-            short_ep = ep.split("/")[-1]
-            try:
-                resp = requests.get(
-                    ep,
-                    params={"key": MARKET_API_KEY, "hash_name": h_name},
-                    headers=headers,
-                    timeout=12,
-                )
-                snippet = resp.text[:250].replace("<", "&lt;").replace(">", "&gt;")
-                report.append(
-                    f"• <b>{short_ep}</b> [{h_name[:18]}...]: HTTP <code>{resp.status_code}</code>\n"
-                    f"<code>{snippet}</code>\n"
-                )
-            except Exception as e:
-                report.append(
-                    f"• <b>{short_ep}</b> [{h_name[:18]}...]: خطا <code>{str(e)[:120]}</code>\n"
-                )
-
-    send_telegram("\n".join(report))
+    send_telegram("\n".join(lines))
 
 if __name__ == "__main__":
-    test_api()
+    scan_market()
