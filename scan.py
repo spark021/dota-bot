@@ -48,7 +48,6 @@ def send_telegram(text):
             pass
 
 def detect_variant_strict(url_or_title):
-    # اول از روی خود URL و عنوان آیتم تشخیص بده تا با بخش‌های کناری صفحه قاطی نشود
     for label, pattern in VARIANTS:
         if pattern.search(url_or_title):
             return label
@@ -73,37 +72,9 @@ def find_gems_in_text(text):
                 matched.append(g)
     return matched
 
-def extract_item_specific_gems(page_obj):
-    # سعی کن فقط بخش مربوط به مشخصات/توضیحات آیتم را بخواند نه کل صفحه را
-    selectors = [
-        "[class*='description']",
-        "[class*='item-info']",
-        "[class*='item_info']",
-        "[class*='socket']",
-        "[class*='gem']",
-        "[class*='params']",
-        "[class*='detail']",
-        "main"
-    ]
-    collected = []
-    for sel in selectors:
-        try:
-            loc = page_obj.locator(sel)
-            count = min(loc.count(), 4)
-            for i in range(count):
-                txt = loc.nth(i).inner_text(timeout=1500)
-                # فقط بخش‌هایی که اندازه معقولی دارند و لیست کل سایت نیستند
-                if 5 < len(txt) < 2500:
-                    for g in find_gems_in_text(txt):
-                        if g not in collected:
-                            collected.append(g)
-        except Exception:
-            continue
-    return collected
-
 def scan_market():
     start_time = time.time()
-    max_runtime_sec = 115
+    max_runtime_sec = 75  # سقف سریع ۷۵ ثانیه‌ای
 
     found = []
     seen_links = set()
@@ -111,8 +82,7 @@ def scan_market():
     scanned_pages = 0
     deep_checked_items = 0
     empty_pages_streak = 0
-    last_err = ""
-    max_pages = 40
+    max_pages = 30
 
     try:
         with sync_playwright() as p:
@@ -126,7 +96,7 @@ def scan_market():
                 locale="en-US"
             )
             page = context.new_page()
-            page.set_default_timeout(25000)
+            page.set_default_timeout(12000)
 
             for p_num in range(1, max_pages + 1):
                 if time.time() - start_time > max_runtime_sec:
@@ -134,8 +104,8 @@ def scan_market():
 
                 try:
                     url = f"https://market.dota2.net/en/?p={p_num}&search=Fractal%20Horns%20of%20Inner%20Abysm&sd=asc"
-                    page.goto(url, wait_until="domcontentloaded", timeout=25000)
-                    page.wait_for_timeout(2000)
+                    page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                    page.wait_for_timeout(1200)
 
                     html = page.content()
                     soup = BeautifulSoup(html, "html.parser")
@@ -160,7 +130,8 @@ def scan_market():
                     empty_pages_streak = 0
                     scanned_pages += 1
 
-                    for item_url, a_tag, var_from_link in page_items:
+                    # محدود کردن آیتم‌های بررسی‌شده در هر صفحه برای سرعت بالا
+                    for item_url, a_tag, var_from_link in page_items[:25]:
                         if time.time() - start_time > max_runtime_sec:
                             break
 
@@ -170,19 +141,21 @@ def scan_market():
                                 parent = parent.parent
                         card_text = parent.get_text(" | ", strip=True) if parent else a_tag.get_text(" ", strip=True)
 
-                        variant = var_from_link or detect_variant_strict(a_tag.get_text(" ", strip=True)) or "Standard"
+                        variant = var_from_link or "Standard"
                         price_val = extract_price_near(card_text)
                         matched = find_gems_in_text(card_text)
 
+                        # برای ارزان‌ترین‌ها (صفحه ۱ و ۲) یا موارد دارای نشانه جم، صفحه آیتم را سریع بخوان
                         hint_in_card = bool(re.search(r"prismatic|gem|socket|paint", card_text, re.IGNORECASE))
-                        if not matched and (p_num <= 3 or hint_in_card):
+                        if not matched and (p_num <= 2 or hint_in_card):
                             try:
-                                page.goto(item_url, wait_until="domcontentloaded", timeout=12000)
-                                page.wait_for_timeout(800)
+                                page.goto(item_url, wait_until="domcontentloaded", timeout=7000)
+                                page.wait_for_timeout(400)
                                 deep_checked_items += 1
-                                matched = extract_item_specific_gems(page)
+                                item_text = page.inner_text("body")
+                                matched = find_gems_in_text(item_text)
                                 if price_val >= 999999.0:
-                                    price_val = extract_price_near(page.inner_text("body"))
+                                    price_val = extract_price_near(item_text)
                             except Exception:
                                 pass
 
@@ -192,21 +165,19 @@ def scan_market():
                             seen_entries.add(entry_key)
                             found.append((price_val, variant, gem_str, item_url, p_num))
 
-                except Exception as e:
-                    last_err = str(e)[:120]
+                except Exception:
                     continue
 
             browser.close()
-    except Exception as e:
-        last_err = str(e)[:120]
+    except Exception:
+        pass
 
     elapsed = int(time.time() - start_time)
 
     if not found:
-        err_note = f"\nجزئیات: <code>{last_err}</code>" if (scanned_pages == 0 and last_err) else ""
         send_telegram(
             f"ℹ️ اسکن انجام شد (<b>{scanned_pages}</b> صفحه و <b>{deep_checked_items}</b> آیتم در {elapsed} ثانیه چک شد)، "
-            f"اما جم غیرپیش‌فرض پیدا نشد.{err_note}"
+            f"اما در این لحظه جم غیرپیش‌فرض پیدا نشد."
         )
         return
 
