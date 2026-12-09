@@ -64,13 +64,22 @@ def extract_price_near(text):
             pass
     return 999999.0
 
+def find_gems_in_text(text):
+    matched = []
+    for g in REAL_GEMS:
+        if re.search(re.escape(g), text, re.IGNORECASE):
+            if g not in matched:
+                matched.append(g)
+    return matched
+
 def scan_market():
     start_time = time.time()
-    max_runtime_sec = 120  # حداکثر ۲ دقیقه کل زمان اجرا
+    max_runtime_sec = 110  # سقف ایمنی حدود ۲ دقیقه
 
     found = []
     seen_links = set()
     scanned_pages = 0
+    deep_checked_items = 0
     max_pages = 40
 
     with sync_playwright() as p:
@@ -84,16 +93,17 @@ def scan_market():
             locale="en-US"
         )
         page = context.new_page()
-        page.set_default_timeout(15000)
+        page.set_default_timeout(12000)
 
         for p_num in range(1, max_pages + 1):
             if time.time() - start_time > max_runtime_sec:
                 break
 
             try:
+                # مرتب‌سازی از ارزان‌ترین به گران‌ترین (sd=asc)
                 url = f"https://market.dota2.net/en/?p={p_num}&search=Fractal%20Horns%20of%20Inner%20Abysm&sd=asc"
-                page.goto(url, wait_until="domcontentloaded", timeout=15000)
-                page.wait_for_timeout(2000)
+                page.goto(url, wait_until="domcontentloaded", timeout=12000)
+                page.wait_for_timeout(1600)
 
                 html = page.content()
                 soup = BeautifulSoup(html, "html.parser")
@@ -115,6 +125,9 @@ def scan_market():
                 scanned_pages += 1
 
                 for item_url, a_tag in page_items:
+                    if time.time() - start_time > max_runtime_sec:
+                        break
+
                     parent = a_tag.parent
                     for _ in range(3):
                         if parent and parent.parent:
@@ -123,12 +136,21 @@ def scan_market():
 
                     variant = detect_variant(f"{item_url} {card_text}") or "Standard"
                     price_val = extract_price_near(card_text)
+                    matched = find_gems_in_text(card_text)
 
-                    matched = []
-                    for g in REAL_GEMS:
-                        if re.search(re.escape(g), card_text, re.IGNORECASE):
-                            if g not in matched:
-                                matched.append(g)
+                    # بررسی عمیق برای ارزان‌ترین‌ها (صفحه ۱ تا ۳) یا هر کارتی که نشانه جم دارد
+                    hint_in_card = bool(re.search(r"prismatic|gem|socket|paint", card_text, re.IGNORECASE))
+                    if not matched and (p_num <= 3 or hint_in_card):
+                        try:
+                            page.goto(item_url, wait_until="domcontentloaded", timeout=9000)
+                            page.wait_for_timeout(700)
+                            item_body = page.inner_text("body")
+                            deep_checked_items += 1
+                            matched = find_gems_in_text(item_body)
+                            if price_val >= 999999.0:
+                                price_val = extract_price_near(item_body)
+                        except Exception:
+                            pass
 
                     gem_str = ", ".join(matched)
                     if matched and "Reflection's Shade" not in gem_str:
@@ -139,24 +161,25 @@ def scan_market():
 
         browser.close()
 
+    elapsed = int(time.time() - start_time)
+
     if not found:
         send_telegram(
-            f"ℹ️ اسکن سریع انجام شد (<b>{scanned_pages}</b> صفحه در {int(time.time() - start_time)} ثانیه بررسی شد)، "
-            f"اما جم غیرپیش‌فرض در این اسکن دیده نشد."
+            f"ℹ️ اسکن انجام شد (<b>{scanned_pages}</b> صفحه و <b>{deep_checked_items}</b> آیتم ارزان به‌طور عمیق در {elapsed} ثانیه چک شد)، "
+            f"اما در این لحظه جم غیرپیش‌فرض پیدا نشد."
         )
         return
 
     found.sort(key=lambda x: x[0])
-    lines = [f"✅ <b>جم‌های پیدا شده ({len(found)} مورد در {scanned_pages} صفحه):</b>\n"]
+    lines = [f"🔥 <b>جم‌های پیدا شده — مرتب از ارزان‌ترین ({len(found)} مورد):</b>\n"]
     for idx, (price, variant, gem, link, p_num) in enumerate(found, 1):
         p_str = f"{price}" if price < 999999.0 else "نامشخص"
         lines.append(
             f"{idx}. <b>{gem}</b> [{variant}] (صفحه {p_num}) — قیمت: <code>{p_str}</code>\n"
-            f"🔗 <a href='{link}'>لینک مستقیم</a>\n"
+            f"🔗 <a href='{link}'>خرید سریع</a>\n"
         )
 
     send_telegram("\n".join(lines))
 
 if __name__ == "__main__":
     scan_market()
-
