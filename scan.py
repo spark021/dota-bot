@@ -63,13 +63,6 @@ HASH_NAMES = [
     "Autographed Fractal Horns of Inner Abysm",
 ]
 
-PER_VARIANT_LIMIT = {
-    "Standard": 90,
-    "Inscribed": 90,
-    "Autographed": 70,
-    "Exalted": 70,
-}
-
 
 def send_telegram(text):
     if not BOT_TOKEN or not CHAT_ID:
@@ -156,7 +149,7 @@ def fetch_api_listings():
                 if isinstance(rows, list):
                     valid_rows = [r for r in rows if isinstance(r, dict)]
                     valid_rows.sort(key=lambda r: normalize_api_price(r.get("price"), cur))
-                    for row in valid_rows[:90]:
+                    for row in valid_rows[:120]:
                         price_val = normalize_api_price(row.get("price"), cur)
                         if price_val >= 999999.0:
                             continue
@@ -174,10 +167,6 @@ def fetch_api_listings():
 
 
 def extract_valuable_gems_from_page(full_body_text):
-    """
-    متن صفحه را پس از جدا کردن بخش‌های تاریخچه و آیتم‌های مشابه بررسی می‌کند
-    تا همه جم‌های باارزش واقعیِ آیتم را پیدا کند.
-    """
     cut_markers = [
         "purchase history",
         "similar items",
@@ -204,6 +193,31 @@ def extract_valuable_gems_from_page(full_body_text):
     return matched
 
 
+def build_balanced_targets(api_listings):
+    """ترکیبی از ارزان‌ترین‌ها و آگهی‌های بالاتر هر مدل را برای پوشش بهتر انتخاب می‌کند"""
+    by_variant = {}
+    for item in api_listings:
+        by_variant.setdefault(item["variant"], []).append(item)
+
+    selected = []
+    seen_urls = set()
+
+    for v, items in by_variant.items():
+        # اول تا ۷۵ تای ارزان‌ترین هر مدل
+        for it in items[:75]:
+            if it["url"] not in seen_urls:
+                seen_urls.add(it["url"])
+                selected.append(it)
+        # سپس نمونه‌ای از آگهی‌های بالاترِ همان مدل (از ردیف ۷۵ تا انتها)
+        for it in items[75:120:2]:
+            if it["url"] not in seen_urls:
+                seen_urls.add(it["url"])
+                selected.append(it)
+
+    selected.sort(key=lambda x: x["price"])
+    return selected
+
+
 def scan_market():
     start_time = time.time()
     max_runtime_sec = 320
@@ -211,15 +225,9 @@ def scan_market():
     api_listings = fetch_api_listings()
     raw_candidates = []
     checked_count = 0
+    checked_by_variant = {}
 
-    targets = []
-    per_variant_count = {}
-    for item in api_listings:
-        v = item["variant"]
-        limit = PER_VARIANT_LIMIT.get(v, 70)
-        per_variant_count[v] = per_variant_count.get(v, 0) + 1
-        if per_variant_count[v] <= limit:
-            targets.append(item)
+    targets = build_balanced_targets(api_listings)
 
     try:
         with sync_playwright() as p:
@@ -233,23 +241,21 @@ def scan_market():
                 locale="en-US",
             )
             page = context.new_page()
-            page.set_default_timeout(12000)
+            page.set_default_timeout(9000)
 
             for item in targets:
                 if time.time() - start_time > max_runtime_sec:
                     break
                 try:
-                    page.goto(item["url"], wait_until="domcontentloaded", timeout=9000)
-                    try:
-                        page.wait_for_load_state("networkidle", timeout=2500)
-                    except Exception:
-                        page.wait_for_timeout(700)
-
+                    page.goto(item["url"], wait_until="domcontentloaded", timeout=7000)
+                    page.wait_for_timeout(450)
                     checked_count += 1
+                    v = item["variant"]
+                    checked_by_variant[v] = checked_by_variant.get(v, 0) + 1
                     body_text = page.inner_text("body")
                     gems = extract_valuable_gems_from_page(body_text)
                     for g in gems:
-                        raw_candidates.append((item["price"], item["variant"], g, item["url"]))
+                        raw_candidates.append((item["price"], v, g, item["url"]))
                 except Exception:
                     continue
 
@@ -257,7 +263,6 @@ def scan_market():
     except Exception:
         pass
 
-    # برای هر ترکیب (جم + مدل) فقط ارزان‌ترین قیمت را نگه می‌داریم
     cheapest_by_key = {}
     for price_val, variant, gem_name, item_url in raw_candidates:
         key = (gem_name.lower(), variant.lower())
@@ -274,10 +279,17 @@ def scan_market():
     api_status = "فعال" if MARKET_API_KEY else "غیرفعال"
 
     if not found:
-        send_telegram(
+        detail_lines = "\n".join([
+            f"• {v}: {cnt} بررسی"
+            for v, cnt in sorted(checked_by_variant.items())
+        ])
+        msg = (
             f"ℹ️ اسکن انجام شد (<b>{len(api_listings)}</b> آگهی از API، <b>{checked_count}</b> آیتم بررسی‌شده در {elapsed} ثانیه | API: {api_status})، "
             f"اما جم باارزشی پیدا نشد."
         )
+        if detail_lines:
+            msg += f"\n\n📊 <b>تعداد بررسی هر مدل:</b>\n{detail_lines}"
+        send_telegram(msg)
         return
 
     lines = [
