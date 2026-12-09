@@ -1,6 +1,5 @@
 import os
 import re
-import time
 import requests
 from urllib.parse import quote
 from playwright.sync_api import sync_playwright
@@ -8,53 +7,6 @@ from playwright.sync_api import sync_playwright
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
-
-VALUABLE_GEMS = [
-    "Creator's Light",
-    "Rubiline",
-    "Plushy Shag",
-    "Explosive Burst",
-    "Cursed Black",
-    "Deep Green",
-    "Dungeon Doom",
-    "Brusque Britches Beige",
-    "Unhallowed Ground",
-    "Ships in the Night",
-    "Miasmatic Grey",
-    "Plague Grey",
-    "Crystalline Blue",
-    "Earth Green",
-    "Tnim S'nnam",
-    "Legacy",
-    "Verdant Green",
-    "Sea Green",
-    "Summer Warmth",
-    "Champion's Green",
-    "Blossom Red",
-    "Creator's Red",
-    "Creator's Blue",
-    "Creator's Gold",
-    "Creator's Purple",
-    "Creator's Orange",
-    "Creator's Pink",
-    "Dredge Earth",
-]
-
-PRIORITY_GEMS = {
-    "creator's light",
-    "rubiline",
-    "plushy shag",
-    "cursed black",
-    "explosive burst",
-    "legacy",
-}
-
-VARIANTS = [
-    ("Autographed", re.compile(r"autographed\s+fractal\s+horns\s+of\s+inner\s+abysm", re.IGNORECASE)),
-    ("Inscribed", re.compile(r"inscribed\s+fractal\s+horns\s+of\s+inner\s+abysm", re.IGNORECASE)),
-    ("Exalted", re.compile(r"exalted\s+fractal\s+horns\s+of\s+inner\s+abysm", re.IGNORECASE)),
-    ("Standard", re.compile(r"fractal\s+horns\s+of\s+inner\s+abysm", re.IGNORECASE)),
-]
 
 HASH_NAMES = [
     "Fractal Horns of Inner Abysm",
@@ -68,38 +20,17 @@ def send_telegram(text):
     if not BOT_TOKEN or not CHAT_ID:
         return
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    clean_text = text if (text and text.strip()) else "ℹ️ اسکن تمام شد."
-    for i in range(0, len(clean_text), 4000):
-        try:
-            resp = requests.post(
-                url,
-                data={
-                    "chat_id": CHAT_ID,
-                    "text": clean_text[i:i + 4000],
-                    "parse_mode": "HTML",
-                    "disable_web_page_preview": True,
-                },
-                timeout=15,
-            )
-            if resp.status_code != 200:
-                requests.post(
-                    url,
-                    data={
-                        "chat_id": CHAT_ID,
-                        "text": clean_text[i:i + 4000],
-                        "disable_web_page_preview": True,
-                    },
-                    timeout=15,
-                )
-        except Exception:
-            pass
-
-
-def detect_variant_strict(text):
-    for label, pattern in VARIANTS:
-        if pattern.search(text):
-            return label
-    return "Standard"
+    for i in range(0, len(text), 4000):
+        requests.post(
+            url,
+            data={
+                "chat_id": CHAT_ID,
+                "text": text[i:i + 4000],
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
+        )
 
 
 def normalize_api_price(raw_price, currency="USD"):
@@ -124,17 +55,13 @@ def build_item_url(row, hash_name):
     inst = row.get("instance")
     if cls and inst:
         return f"https://market.dota2.net/en/item/{cls}-{inst}-{quote(hash_name)}/"
-    return f"https://market.dota2.net/en/?search={quote(hash_name)}&sd=asc"
+    return ""
 
 
-def fetch_api_listings():
-    listings = []
-    if not MARKET_API_KEY:
-        return listings
-
-    headers = {"X-API-KEY": MARKET_API_KEY}
+def get_first_items():
+    items = []
+    headers = {"X-API-KEY": MARKET_API_KEY} if MARKET_API_KEY else {}
     for h_name in HASH_NAMES:
-        variant = detect_variant_strict(h_name)
         try:
             resp = requests.get(
                 "https://market.dota2.net/api/v2/search-item-by-hash-name-specific",
@@ -146,165 +73,57 @@ def fetch_api_listings():
                 payload = resp.json()
                 cur = payload.get("currency", "USD") if isinstance(payload, dict) else "USD"
                 rows = payload.get("data", []) if isinstance(payload, dict) else []
-                if isinstance(rows, list):
-                    valid_rows = [r for r in rows if isinstance(r, dict)]
-                    valid_rows.sort(key=lambda r: normalize_api_price(r.get("price"), cur))
-                    for row in valid_rows[:120]:
-                        price_val = normalize_api_price(row.get("price"), cur)
-                        if price_val >= 999999.0:
-                            continue
-                        url = build_item_url(row, h_name)
-                        listings.append({
-                            "price": price_val,
-                            "variant": variant,
-                            "url": url,
+                valid = [r for r in rows if isinstance(r, dict)]
+                valid.sort(key=lambda r: normalize_api_price(r.get("price"), cur))
+                for r in valid[:2]:
+                    u = build_item_url(r, h_name)
+                    if u:
+                        items.append({
+                            "hash_name": h_name,
+                            "price": normalize_api_price(r.get("price"), cur),
+                            "url": u,
                         })
         except Exception:
             continue
-
-    listings.sort(key=lambda x: x["price"])
-    return listings
+    return items
 
 
-def extract_valuable_gems_from_page(full_body_text):
-    cut_markers = [
-        "purchase history",
-        "similar items",
-        "recommended",
-        "other items",
-        "история покупок",
-        "похожие",
-    ]
-    text = full_body_text
-    lower_text = text.lower()
-    cut_idx = len(text)
-    for marker in cut_markers:
-        idx = lower_text.find(marker)
-        if 120 < idx < cut_idx:
-            cut_idx = idx
-    text = text[:cut_idx]
+def run_diag():
+    samples = get_first_items()
+    out = ["🧪 <b>تست تشخیص جم روی آگهی‌های ابتدایی:</b>\n"]
 
-    matched = []
-    for gem in sorted(VALUABLE_GEMS, key=len, reverse=True):
-        pattern = r"(?<!\w)" + re.escape(gem) + r"(?!\w)"
-        if re.search(pattern, text, re.IGNORECASE):
-            if gem not in matched:
-                matched.append(gem)
-    return matched
-
-
-def build_balanced_targets(api_listings):
-    """ترکیبی از ارزان‌ترین‌ها و آگهی‌های بالاتر هر مدل را برای پوشش بهتر انتخاب می‌کند"""
-    by_variant = {}
-    for item in api_listings:
-        by_variant.setdefault(item["variant"], []).append(item)
-
-    selected = []
-    seen_urls = set()
-
-    for v, items in by_variant.items():
-        # اول تا ۷۵ تای ارزان‌ترین هر مدل
-        for it in items[:75]:
-            if it["url"] not in seen_urls:
-                seen_urls.add(it["url"])
-                selected.append(it)
-        # سپس نمونه‌ای از آگهی‌های بالاترِ همان مدل (از ردیف ۷۵ تا انتها)
-        for it in items[75:120:2]:
-            if it["url"] not in seen_urls:
-                seen_urls.add(it["url"])
-                selected.append(it)
-
-    selected.sort(key=lambda x: x["price"])
-    return selected
-
-
-def scan_market():
-    start_time = time.time()
-    max_runtime_sec = 320
-
-    api_listings = fetch_api_listings()
-    raw_candidates = []
-    checked_count = 0
-    checked_by_variant = {}
-
-    targets = build_balanced_targets(api_listings)
-
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
-            )
-            context = browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-                viewport={"width": 1366, "height": 900},
-                locale="en-US",
-            )
-            page = context.new_page()
-            page.set_default_timeout(9000)
-
-            for item in targets:
-                if time.time() - start_time > max_runtime_sec:
-                    break
-                try:
-                    page.goto(item["url"], wait_until="domcontentloaded", timeout=7000)
-                    page.wait_for_timeout(450)
-                    checked_count += 1
-                    v = item["variant"]
-                    checked_by_variant[v] = checked_by_variant.get(v, 0) + 1
-                    body_text = page.inner_text("body")
-                    gems = extract_valuable_gems_from_page(body_text)
-                    for g in gems:
-                        raw_candidates.append((item["price"], v, g, item["url"]))
-                except Exception:
-                    continue
-
-            browser.close()
-    except Exception:
-        pass
-
-    cheapest_by_key = {}
-    for price_val, variant, gem_name, item_url in raw_candidates:
-        key = (gem_name.lower(), variant.lower())
-        if key not in cheapest_by_key or price_val < cheapest_by_key[key][0]:
-            cheapest_by_key[key] = (price_val, variant, gem_name, item_url)
-
-    def sort_key(item):
-        price_val, _, gem_str, _ = item
-        is_top = 0 if gem_str.lower() in PRIORITY_GEMS else 1
-        return (is_top, price_val)
-
-    found = sorted(cheapest_by_key.values(), key=sort_key)
-    elapsed = int(time.time() - start_time)
-    api_status = "فعال" if MARKET_API_KEY else "غیرفعال"
-
-    if not found:
-        detail_lines = "\n".join([
-            f"• {v}: {cnt} بررسی"
-            for v, cnt in sorted(checked_by_variant.items())
-        ])
-        msg = (
-            f"ℹ️ اسکن انجام شد (<b>{len(api_listings)}</b> آگهی از API، <b>{checked_count}</b> آیتم بررسی‌شده در {elapsed} ثانیه | API: {api_status})، "
-            f"اما جم باارزشی پیدا نشد."
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
         )
-        if detail_lines:
-            msg += f"\n\n📊 <b>تعداد بررسی هر مدل:</b>\n{detail_lines}"
-        send_telegram(msg)
-        return
-
-    lines = [
-        f"💎 <b>ارزان‌ترین جم‌های باارزش ({len(found)} ترکیب | {checked_count} آیتم بررسی در {elapsed}s):</b>\n"
-    ]
-    for idx, (price, variant, gem, link) in enumerate(found, 1):
-        p_str = f"${price}" if price < 999999.0 else "نامشخص"
-        badge = "⭐ " if gem.lower() in PRIORITY_GEMS else ""
-        lines.append(
-            f"{idx}. {badge}<b>{gem}</b> [{variant}] — قیمت: <code>{p_str}</code>\n"
-            f"🔗 <a href='{link}'>خرید سریع</a>\n"
+        page = browser.new_page(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            viewport={"width": 1366, "height": 900},
+            locale="en-US",
         )
+        page.set_default_timeout(12000)
 
-    send_telegram("\n".join(lines))
+        for idx, it in enumerate(samples, 1):
+            try:
+                page.goto(it["url"], wait_until="domcontentloaded", timeout=10000)
+                page.wait_for_timeout(1200)
+                body = page.inner_text("body")
+                lines = [" ".join(ln.split()).strip() for ln in body.splitlines() if ln.strip()]
+                gem_lines = [ln for ln in lines if re.search(r"gem|socket|autopurchase", ln, re.IGNORECASE)]
+                snippet = " | ".join(gem_lines[:6]) if gem_lines else "هیچ خط مرتبط با gem/socket/autopurchase پیدا نشد"
+                out.append(
+                    f"{idx}. <b>{it['hash_name']}</b> — <code>${it['price']}</code>\n"
+                    f"🔗 <a href='{it['url']}'>لینک</a>\n"
+                    f"📝 <code>{snippet[:350]}</code>\n"
+                )
+            except Exception as e:
+                out.append(f"{idx}. خطا در باز کردن: {e}\n")
+
+        browser.close()
+
+    send_telegram("\n".join(out))
 
 
 if __name__ == "__main__":
-    scan_market()
+    run_diag()
