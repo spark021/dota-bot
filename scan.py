@@ -9,16 +9,39 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
 
-REAL_GEMS = [
-    "Explosive Burst", "Cursed Black", "Deep Green", "Dungeon Doom",
-    "Brusque Britches Beige", "Unhallowed Ground", "Ships in the Night",
-    "Miasmatic Grey", "Plague Grey", "Crystalline Blue", "Rubiline",
-    "Plushy Shag", "Earth Green", "Tnim S'nnam", "Creator's Light",
-    "Legacy", "Verdant Green", "Sea Green", "Summer Warmth",
-    "Champion's Green", "Blossom Red", "Creator's Red", "Creator's Blue",
-    "Creator's Gold", "Creator's Purple", "Creator's Orange", "Creator's Pink",
-    "Dredge Earth", "Miasmatic", "Crystalline"
+# جم‌های باارزش و پرطرفدار (بدون Reflection's Shade و بدون کلمات ناقص)
+VALUABLE_GEMS = [
+    "Creator's Light",
+    "Rubiline",
+    "Plushy Shag",
+    "Explosive Burst",
+    "Cursed Black",
+    "Deep Green",
+    "Dungeon Doom",
+    "Brusque Britches Beige",
+    "Unhallowed Ground",
+    "Ships in the Night",
+    "Miasmatic Grey",
+    "Plague Grey",
+    "Crystalline Blue",
+    "Earth Green",
+    "Tnim S'nnam",
+    "Legacy",
+    "Verdant Green",
+    "Sea Green",
+    "Summer Warmth",
+    "Champion's Green",
+    "Blossom Red",
+    "Creator's Red",
+    "Creator's Blue",
+    "Creator's Gold",
+    "Creator's Purple",
+    "Creator's Orange",
+    "Creator's Pink",
+    "Dredge Earth"
 ]
+
+PRIORITY_GEMS = {"creator's light", "rubiline", "plushy shag", "cursed black", "explosive burst", "legacy"}
 
 VARIANTS = [
     ("Autographed", re.compile(r"autographed\s+fractal\s+horns\s+of\s+inner\s+abysm", re.IGNORECASE)),
@@ -64,10 +87,12 @@ def detect_variant_strict(text):
 
 def find_gems_in_text(text):
     matched = []
-    for g in REAL_GEMS:
+    # مرتب‌سازی بر اساس طول نام (از بلندتر به کوتاه‌تر) تا نام‌های کامل اولویت داشته باشند
+    for g in sorted(VALUABLE_GEMS, key=len, reverse=True):
         if g.lower() == "reflection's shade":
             continue
-        if re.search(r"\b" + re.escape(g) + r"\b", text, re.IGNORECASE):
+        pattern = r"(?<!\w)" + re.escape(g) + r"(?!\w)"
+        if re.search(pattern, text, re.IGNORECASE):
             if g not in matched:
                 matched.append(g)
     return matched
@@ -102,20 +127,15 @@ def fetch_api_offers():
                 data = resp.json()
                 rows = data.get("data") if isinstance(data, dict) else []
                 if isinstance(rows, list):
-                    for row in rows[:30]:
+                    for row in rows[:35]:
                         p_float = normalize_api_price(row.get("price"))
                         item_id = row.get("id") or row.get("classid") or ""
                         link = f"https://market.dota2.net/en/?search={requests.utils.quote(h_name)}&sd=asc"
                         if item_id:
                             link = f"https://market.dota2.net/en/item/{item_id}-{requests.utils.quote(h_name)}/"
                         gems = find_gems_in_text(str(row))
-                        api_items.append({
-                            "price": p_float,
-                            "variant": variant,
-                            "gems": gems,
-                            "link": link,
-                            "page": 0
-                        })
+                        if gems:
+                            api_items.append((p_float, variant, gems, link, 0))
         except Exception:
             continue
     return api_items
@@ -144,20 +164,14 @@ def extract_item_price_and_gems(full_body_text):
 
 def scan_market():
     start_time = time.time()
-    max_runtime_sec = 140
+    max_runtime_sec = 145
 
-    raw_candidates = []
-    api_rows = fetch_api_offers()
-    for r in api_rows:
-        if r["gems"]:
-            raw_candidates.append((r["price"], r["variant"], r["gems"], r["link"], r["page"]))
-
+    raw_candidates = fetch_api_offers()
     seen_links = set()
     scanned_pages = 0
     deep_checked_items = 0
     empty_pages_streak = 0
-    max_pages = 35
-    debug_info = ""
+    max_pages = 40
 
     try:
         with sync_playwright() as p:
@@ -180,16 +194,10 @@ def scan_market():
                 try:
                     url = f"https://market.dota2.net/en/?p={p_num}&search=Fractal%20Horns%20of%20Inner%20Abysm&sd=asc"
                     resp = page.goto(url, wait_until="domcontentloaded", timeout=20000)
-                    page.wait_for_timeout(1800)
+                    page.wait_for_timeout(1600)
 
                     html = page.content()
                     soup = BeautifulSoup(html, "html.parser")
-                    body_preview = " ".join(page.inner_text("body").split())[:160]
-
-                    all_item_links = [
-                        a["href"].strip() for a in soup.find_all("a", href=True)
-                        if "/item/" in a["href"]
-                    ]
 
                     page_items = []
                     for a in soup.find_all("a", href=True):
@@ -202,10 +210,6 @@ def scan_market():
                                 seen_links.add(full_url)
                                 page_items.append((full_url, a, var_from_link or "Standard"))
 
-                    if p_num == 1 and not page_items:
-                        st = resp.status if resp else "None"
-                        debug_info = f"\nوضعیت صفحه ۱: HTTP {st} | لینک‌های /item/: {len(all_item_links)} | متن: <code>{body_preview}</code>"
-
                     if not page_items:
                         empty_pages_streak += 1
                         if empty_pages_streak >= 2 and p_num > 1:
@@ -215,7 +219,7 @@ def scan_market():
                     empty_pages_streak = 0
                     scanned_pages += 1
 
-                    check_limit = 35 if p_num <= 4 else 20
+                    check_limit = 35 if p_num <= 5 else 20
                     for item_url, a_tag, var_from_link in page_items[:check_limit]:
                         if time.time() - start_time > max_runtime_sec:
                             break
@@ -224,10 +228,10 @@ def scan_market():
                         card_text = a_tag.get_text(" ", strip=True)
                         hint_in_card = bool(re.search(r"prismatic|gem|socket|paint", card_text, re.IGNORECASE))
 
-                        if p_num <= 4 or hint_in_card:
+                        if p_num <= 5 or hint_in_card:
                             try:
                                 page.goto(item_url, wait_until="domcontentloaded", timeout=9000)
-                                page.wait_for_timeout(500)
+                                page.wait_for_timeout(450)
                                 deep_checked_items += 1
                                 item_text = page.inner_text("body")
                                 price_val, matched = extract_item_price_and_gems(item_text)
@@ -236,27 +240,26 @@ def scan_market():
                             except Exception:
                                 pass
 
-                except Exception as e:
-                    if p_num == 1 and not debug_info:
-                        debug_info = f"\nخطای صفحه ۱: <code>{str(e)[:150]}</code>"
+                except Exception:
                     continue
 
             browser.close()
-    except Exception as e:
-        if not debug_info:
-            debug_info = f"\nخطای مرورگر: <code>{str(e)[:150]}</code>"
+    except Exception:
+        pass
 
+    # حذف جم‌های نویز ثابت، ولی جم‌های مهم و باارزش را هرگز به عنوان نویز حذف نکن
     gem_freq = {}
     for _, _, gems_list, _, _ in raw_candidates:
         for g in gems_list:
             gem_freq[g] = gem_freq.get(g, 0) + 1
 
     noise_gems = set()
-    if len(raw_candidates) >= 6:
+    if len(raw_candidates) >= 8:
         for g, cnt in gem_freq.items():
-            if cnt / len(raw_candidates) > 0.55:
+            if g.lower() not in PRIORITY_GEMS and (cnt / len(raw_candidates)) > 0.65:
                 noise_gems.add(g)
 
+    # نگه‌داشتن فقط ارزان‌ترین مورد برای هر ترکیب (جم + مدل)
     cheapest_by_key = {}
     for price_val, variant, gems_list, item_url, p_num in raw_candidates:
         clean_gems = [g for g in gems_list if g not in noise_gems]
@@ -267,23 +270,30 @@ def scan_market():
         if key not in cheapest_by_key or price_val < cheapest_by_key[key][0]:
             cheapest_by_key[key] = (price_val, variant, gem_str, item_url, p_num)
 
-    found = sorted(cheapest_by_key.values(), key=lambda x: x[0])
+    # اولویت دادن به جم‌های ویژه (مثل Creator's Light، Rubiline، Plushy Shag) و سپس مرتب‌سازی بر اساس قیمت
+    def sort_key(item):
+        price_val, _, gem_str, _, _ = item
+        is_top = 0 if any(pg in gem_str.lower() for pg in PRIORITY_GEMS) else 1
+        return (is_top, price_val)
+
+    found = sorted(cheapest_by_key.values(), key=sort_key)
     elapsed = int(time.time() - start_time)
     api_status = "فعال" if MARKET_API_KEY else "غیرفعال"
 
     if not found:
         send_telegram(
             f"ℹ️ اسکن انجام شد (<b>{scanned_pages}</b> صفحه، <b>{deep_checked_items}</b> آیتم در {elapsed} ثانیه | API: {api_status})، "
-            f"اما جم غیرپیش‌فرض پیدا نشد.{debug_info}"
+            f"اما جم باارزشی پیدا نشد."
         )
         return
 
-    lines = [f"💎 <b>ارزان‌ترینِ هر مدل/جم ({len(found)} مورد | API: {api_status}):</b>\n"]
+    lines = [f"💎 <b>ارزان‌ترین جم‌های باارزش ({len(found)} مورد | API: {api_status}):</b>\n"]
     for idx, (price, variant, gem, link, p_num) in enumerate(found, 1):
         p_str = f"{price}" if price < 999999.0 else "نامشخص"
         page_label = f"صفحه {p_num}" if p_num > 0 else "API"
+        badge = "⭐ " if any(pg in gem.lower() for pg in PRIORITY_GEMS) else ""
         lines.append(
-            f"{idx}. <b>{gem}</b> [{variant}] ({page_label}) — قیمت: <code>{p_str}</code>\n"
+            f"{idx}. {badge}<b>{gem}</b> [{variant}] ({page_label}) — قیمت: <code>{p_str}</code>\n"
             f"🔗 <a href='{link}'>خرید سریع</a>\n"
         )
 
