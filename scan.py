@@ -56,6 +56,13 @@ HASH_NAMES = [
     "Autographed Fractal Horns of Inner Abysm",
 ]
 
+PER_VARIANT_LIMIT = {
+    "Standard": 80,
+    "Inscribed": 80,
+    "Autographed": 60,
+    "Exalted": 60,
+}
+
 def send_telegram(text):
     if not BOT_TOKEN or not CHAT_ID:
         return
@@ -146,7 +153,7 @@ def fetch_api_listings():
                 cur = payload.get("currency", "USD") if isinstance(payload, dict) else "USD"
                 rows = payload.get("data", []) if isinstance(payload, dict) else []
                 if isinstance(rows, list):
-                    for row in rows[:45]:
+                    for row in rows[:80]:
                         if not isinstance(row, dict):
                             continue
                         price_val = normalize_api_price(row.get("price"), cur)
@@ -195,11 +202,12 @@ def extract_gems_from_socket_zone(full_body_text):
 
 def scan_market():
     start_time = time.time()
-    max_runtime_sec = 145
+    max_runtime_sec = 300
 
     api_listings = fetch_api_listings()
     raw_candidates = []
     checked_count = 0
+    checked_by_variant = {}
 
     floor_by_variant = {}
     for item in api_listings:
@@ -212,8 +220,9 @@ def scan_market():
     per_variant_count = {}
     for item in api_listings:
         v = item["variant"]
+        limit = PER_VARIANT_LIMIT.get(v, 60)
         per_variant_count[v] = per_variant_count.get(v, 0) + 1
-        if per_variant_count[v] <= 35:
+        if per_variant_count[v] <= limit:
             targets.append(item)
 
     try:
@@ -228,19 +237,21 @@ def scan_market():
                 locale="en-US"
             )
             page = context.new_page()
-            page.set_default_timeout(12000)
+            page.set_default_timeout(9000)
 
             for item in targets:
                 if time.time() - start_time > max_runtime_sec:
                     break
                 try:
-                    page.goto(item["url"], wait_until="domcontentloaded", timeout=9000)
-                    page.wait_for_timeout(400)
+                    page.goto(item["url"], wait_until="domcontentloaded", timeout=7000)
+                    page.wait_for_timeout(200)
                     checked_count += 1
+                    v = item["variant"]
+                    checked_by_variant[v] = checked_by_variant.get(v, 0) + 1
                     body_text = page.inner_text("body")
                     gems = extract_gems_from_socket_zone(body_text)
                     for g in gems:
-                        raw_candidates.append((item["price"], item["variant"], g, item["url"]))
+                        raw_candidates.append((item["price"], v, g, item["url"]))
                 except Exception:
                     continue
 
@@ -248,7 +259,6 @@ def scan_market():
     except Exception:
         pass
 
-    # نگه‌داشتن فقط ارزان‌ترین قیمت برای هر ترکیب (جم + مدل)
     cheapest_by_key = {}
     for price_val, variant, gem_name, item_url in raw_candidates:
         key = (gem_name.lower(), variant.lower())
@@ -265,13 +275,16 @@ def scan_market():
     api_status = "فعال" if MARKET_API_KEY else "غیرفعال"
 
     if not found:
-        floor_lines = "\n".join([f"• {v}: <code>${p}</code>" for v, p in sorted(floor_by_variant.items())])
+        floor_lines = "\n".join([
+            f"• {v}: <code>${p}</code> ({checked_by_variant.get(v, 0)} بررسی)"
+            for v, p in sorted(floor_by_variant.items())
+        ])
         msg = (
             f"ℹ️ اسکن انجام شد (<b>{len(api_listings)}</b> آگهی از API، <b>{checked_count}</b> آیتم بررسی‌شده در {elapsed} ثانیه | API: {api_status})، "
             f"اما جم باارزشی در محدوده بررسی‌شده پیدا نشد."
         )
         if floor_lines:
-            msg += f"\n\n📉 <b>ارزان‌ترین قیمت هر مدل در API:</b>\n{floor_lines}"
+            msg += f"\n\n📉 <b>ارزان‌ترین قیمت و تعداد بررسی هر مدل:</b>\n{floor_lines}"
         send_telegram(msg)
         return
 
