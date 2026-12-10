@@ -128,10 +128,6 @@ def fetch_api_listings():
 
 
 def extract_all_prismatic_gems(full_body_text):
-    """
-    هر نوع Prismatic Gem موجود در بخش مشخصات خود آیتم (قبل از Requests to autopurchase)
-    را به‌صورت خودکار استخراج می‌کند.
-    """
     if not full_body_text:
         return []
 
@@ -147,7 +143,7 @@ def extract_all_prismatic_gems(full_body_text):
 
         m = re.search(r"([A-Za-z0-9'().,\- ]+?)\s*Prismatic\s*Gem", clean_ln, re.IGNORECASE)
         if m:
-            gem_name = m.group(1).strip(" :-|•")
+            gem_name = " ".join(m.group(1).split()).strip(" :-|•")
             if 2 <= len(gem_name) <= 45 and gem_name not in gems_found:
                 gems_found.append(gem_name)
 
@@ -213,34 +209,23 @@ def scan_market():
     except Exception:
         pass
 
-    # نگه‌داشتن ارزان‌ترین قیمت برای هر جمِ متفاوت
     cheapest_by_gem = {}
     for price_val, variant, gem_name, item_url in raw_candidates:
         key = gem_name.lower()
         if key not in cheapest_by_gem or price_val < cheapest_by_gem[key][0]:
             cheapest_by_gem[key] = (price_val, variant, gem_name, item_url)
 
-    # همه جم‌های متفاوتِ یافت‌شده به ترتیب ارزان‌ترین قیمت
     found = sorted(cheapest_by_gem.values(), key=lambda x: x[0])
     elapsed = int(time.time() - start_time)
-    api_status = "فعال" if MARKET_API_KEY else "غیرفعال"
 
     if not found:
-        send_telegram(
-            f"ℹ️ اسکن انجام شد (<b>{len(api_listings)}</b> آگهی از API، <b>{checked_count}</b> آیتم بررسی‌شده در {elapsed} ثانیه | API: {api_status})، "
-            f"اما جمی پیدا نشد."
-        )
+        send_telegram(f"ℹ️ اسکن انجام شد ({checked_count} بررسی در {elapsed}s) — جمی یافت نشد.")
         return
 
-    lines = [
-        f"💎 <b>ارزان‌ترین قیمت برای {len(found)} جم متفاوت پیدا‌شده ({checked_count} آیتم بررسی در {elapsed}s):</b>\n"
-    ]
+    lines = [f"💎 <b>جم‌های آرکانا ({len(found)} مورد | {checked_count} بررسی | {elapsed}s)</b>\n"]
     for idx, (price, variant, gem, link) in enumerate(found, 1):
         p_str = f"${price}" if price < 999999.0 else "نامشخص"
-        lines.append(
-            f"{idx}. <b>{gem}</b> [{variant}] — قیمت: <code>{p_str}</code>\n"
-            f"🔗 <a href='{link}'>خرید سریع</a>\n"
-        )
+        lines.append(f"{idx}. <b>{gem}</b> [{variant}] — <code>{p_str}</code> | <a href='{link}'>لینک</a>")
 
     send_telegram("\n".join(lines))
 
