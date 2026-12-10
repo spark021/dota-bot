@@ -10,6 +10,9 @@ CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 CHAT_ID_2 = os.environ.get("CHAT_ID_2", "").strip()
 MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
 
+MAX_PRICE = 250.0  # حداکثر قیمت به دلار برای بررسی آگهی‌ها
+MAX_RUNTIME_SEC = 480  # حداکثر زمان اجرا (۸ دقیقه - هماهنگ با بازه ۱۵ دقیقه‌ای)
+
 PRIORITY_GEMS = {
     "creator's light",
     "rubiline",
@@ -136,9 +139,9 @@ def fetch_api_listings():
                 if isinstance(rows, list):
                     valid_rows = [r for r in rows if isinstance(r, dict)]
                     valid_rows.sort(key=lambda r: normalize_api_price(r.get("price"), cur))
-                    for row in valid_rows[:120]:
+                    for row in valid_rows:
                         price_val = normalize_api_price(row.get("price"), cur)
-                        if price_val >= 999999.0:
+                        if price_val >= 999999.0 or price_val > MAX_PRICE:
                             continue
                         url = build_item_url(row, h_name)
                         listings.append({
@@ -177,17 +180,12 @@ def extract_all_prismatic_gems(full_body_text):
 
 
 def build_targets(api_listings):
-    by_variant = {}
-    for item in api_listings:
-        by_variant.setdefault(item["variant"], []).append(item)
-
     selected = []
     seen_urls = set()
-    for _, items in by_variant.items():
-        for it in items[:100]:
-            if it["url"] not in seen_urls:
-                seen_urls.add(it["url"])
-                selected.append(it)
+    for it in api_listings:
+        if it["url"] not in seen_urls:
+            seen_urls.add(it["url"])
+            selected.append(it)
 
     selected.sort(key=lambda x: x["price"])
     return selected
@@ -195,7 +193,6 @@ def build_targets(api_listings):
 
 def scan_market():
     start_time = time.time()
-    max_runtime_sec = 320
 
     api_listings = fetch_api_listings()
     raw_candidates = []
@@ -214,15 +211,25 @@ def scan_market():
                 viewport={"width": 1366, "height": 900},
                 locale="en-US",
             )
+
+            # مسدود کردن عکس، فونت و استایل برای افزایش سرعت بارگذاری صفحات
+            def block_heavy_resources(route):
+                if route.request.resource_type in ("image", "stylesheet", "font", "media"):
+                    route.abort()
+                else:
+                    route.continue_()
+
+            context.route("**/*", block_heavy_resources)
+
             page = context.new_page()
-            page.set_default_timeout(10000)
+            page.set_default_timeout(9000)
 
             for item in targets:
-                if time.time() - start_time > max_runtime_sec:
+                if time.time() - start_time > MAX_RUNTIME_SEC:
                     break
                 try:
-                    page.goto(item["url"], wait_until="domcontentloaded", timeout=8000)
-                    page.wait_for_timeout(450)
+                    page.goto(item["url"], wait_until="domcontentloaded", timeout=7500)
+                    page.wait_for_timeout(300)
                     checked_count += 1
                     body_text = page.inner_text("body")
                     gems = extract_all_prismatic_gems(body_text)
@@ -247,12 +254,14 @@ def scan_market():
 
     if not found:
         send_telegram(
-            f"ℹ️ اسکن انجام شد (<b>{len(api_listings)}</b> آگهی از API، <b>{checked_count}</b> آیتم بررسی‌شده در {elapsed} ثانیه | API: {api_status})، "
+            f"ℹ️ اسکن انجام شد (<b>{checked_count}</b> از <b>{len(targets)}</b> آگهی زیر ${int(MAX_PRICE)} در {elapsed} ثانیه | API: {api_status})، "
             f"اما جمی پیدا نشد."
         )
         return
 
-    lines = [f"💎 <b>ارزان‌ترین جم‌های پیدا‌شده ({len(found)} مورد | API: {api_status}):</b>\n"]
+    lines = [
+        f"💎 <b>ارزان‌ترین جم‌های پیدا‌شده ({len(found)} مورد | بررسی {checked_count}/{len(targets)} زیر ${int(MAX_PRICE)}):</b>\n"
+    ]
     for idx, (price, variant, gem, link) in enumerate(found, 1):
         p_str = f"${price}" if price < 999999.0 else "نامشخص"
         badge = "⭐ " if any(p in gem.lower() for p in PRIORITY_GEMS) else ""
