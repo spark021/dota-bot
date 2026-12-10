@@ -9,6 +9,15 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
 
+PRIORITY_GEMS = {
+    "creator's light",
+    "rubiline",
+    "plushy shag",
+    "cursed black",
+    "explosive burst",
+    "legacy",
+}
+
 VARIANTS = [
     ("Autographed", re.compile(r"autographed\s+fractal\s+horns\s+of\s+inner\s+abysm", re.IGNORECASE)),
     ("Inscribed", re.compile(r"inscribed\s+fractal\s+horns\s+of\s+inner\s+abysm", re.IGNORECASE)),
@@ -29,8 +38,19 @@ def send_telegram(text):
         return
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     clean_text = text if (text and text.strip()) else "ℹ️ اسکن تمام شد."
-    for i in range(0, len(clean_text), 3800):
-        chunk = clean_text[i:i + 3800]
+
+    chunks = []
+    current = ""
+    for line in clean_text.splitlines(keepends=True):
+        if len(current) + len(line) > 3800 and current:
+            chunks.append(current)
+            current = line
+        else:
+            current += line
+    if current:
+        chunks.append(current)
+
+    for chunk in chunks:
         try:
             resp = requests.post(
                 url,
@@ -217,15 +237,23 @@ def scan_market():
 
     found = sorted(cheapest_by_gem.values(), key=lambda x: x[0])
     elapsed = int(time.time() - start_time)
+    api_status = "فعال" if MARKET_API_KEY else "غیرفعال"
 
     if not found:
-        send_telegram(f"ℹ️ اسکن انجام شد ({checked_count} بررسی در {elapsed}s) — جمی یافت نشد.")
+        send_telegram(
+            f"ℹ️ اسکن انجام شد (<b>{len(api_listings)}</b> آگهی از API، <b>{checked_count}</b> آیتم بررسی‌شده در {elapsed} ثانیه | API: {api_status})، "
+            f"اما جمی پیدا نشد."
+        )
         return
 
-    lines = [f"💎 <b>جم‌های آرکانا ({len(found)} مورد | {checked_count} بررسی | {elapsed}s)</b>\n"]
+    lines = [f"💎 <b>ارزان‌ترین جم‌های پیدا‌شده ({len(found)} مورد | API: {api_status}):</b>\n"]
     for idx, (price, variant, gem, link) in enumerate(found, 1):
         p_str = f"${price}" if price < 999999.0 else "نامشخص"
-        lines.append(f"{idx}. <b>{gem}</b> [{variant}] — <code>{p_str}</code> | <a href='{link}'>لینک</a>")
+        badge = "⭐ " if any(p in gem.lower() for p in PRIORITY_GEMS) else ""
+        lines.append(
+            f"{idx}. {badge}<b>{gem}</b> [{variant}] — قیمت: <code>{p_str}</code>\n"
+            f"🔗 <a href='{link}'>خرید سریع</a>\n"
+        )
 
     send_telegram("\n".join(lines))
 
