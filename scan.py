@@ -10,8 +10,8 @@ CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 CHAT_ID_2 = os.environ.get("CHAT_ID_2", "").strip()
 MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
 
-MAX_PRICE = 250.0  # حداکثر قیمت به دلار برای بررسی آگهی‌ها
-MAX_RUNTIME_SEC = 480  # حداکثر زمان اجرا (۸ دقیقه - هماهنگ با بازه ۱۵ دقیقه‌ای)
+MAX_PRICE = 250.0
+MAX_RUNTIME_SEC = 660  # ۱۱ دقیقه (هماهنگ با بازه ۱۵ دقیقه‌ای در مخزن Public)
 
 PRIORITY_GEMS = {
     "creator's light",
@@ -212,9 +212,9 @@ def scan_market():
                 locale="en-US",
             )
 
-            # مسدود کردن عکس، فونت و استایل برای افزایش سرعت بارگذاری صفحات
+            # فقط عکس و ویدیو را می‌بندیم تا هم سرعت بالا بماند و هم رندر صفحه خراب نشود
             def block_heavy_resources(route):
-                if route.request.resource_type in ("image", "stylesheet", "font", "media"):
+                if route.request.resource_type in ("image", "media"):
                     route.abort()
                 else:
                     route.continue_()
@@ -222,14 +222,14 @@ def scan_market():
             context.route("**/*", block_heavy_resources)
 
             page = context.new_page()
-            page.set_default_timeout(9000)
+            page.set_default_timeout(10000)
 
             for item in targets:
                 if time.time() - start_time > MAX_RUNTIME_SEC:
                     break
                 try:
-                    page.goto(item["url"], wait_until="domcontentloaded", timeout=7500)
-                    page.wait_for_timeout(300)
+                    page.goto(item["url"], wait_until="domcontentloaded", timeout=8000)
+                    page.wait_for_timeout(650)
                     checked_count += 1
                     body_text = page.inner_text("body")
                     gems = extract_all_prismatic_gems(body_text)
