@@ -7,6 +7,7 @@ from playwright.sync_api import sync_playwright
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
+CHAT_ID_2 = os.environ.get("CHAT_ID_2", "").strip()
 MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
 
 PRIORITY_GEMS = {
@@ -34,8 +35,12 @@ HASH_NAMES = [
 
 
 def send_telegram(text):
-    if not BOT_TOKEN or not CHAT_ID:
+    if not BOT_TOKEN:
         return
+    chat_ids = [cid for cid in (CHAT_ID, CHAT_ID_2) if cid]
+    if not chat_ids:
+        return
+
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     clean_text = text if (text and text.strip()) else "ℹ️ اسکن تمام شد."
 
@@ -50,30 +55,31 @@ def send_telegram(text):
     if current:
         chunks.append(current)
 
-    for chunk in chunks:
-        try:
-            resp = requests.post(
-                url,
-                data={
-                    "chat_id": CHAT_ID,
-                    "text": chunk,
-                    "parse_mode": "HTML",
-                    "disable_web_page_preview": True,
-                },
-                timeout=15,
-            )
-            if resp.status_code != 200:
-                requests.post(
+    for cid in chat_ids:
+        for chunk in chunks:
+            try:
+                resp = requests.post(
                     url,
                     data={
-                        "chat_id": CHAT_ID,
+                        "chat_id": cid,
                         "text": chunk,
+                        "parse_mode": "HTML",
                         "disable_web_page_preview": True,
                     },
                     timeout=15,
                 )
-        except Exception:
-            pass
+                if resp.status_code != 200:
+                    requests.post(
+                        url,
+                        data={
+                            "chat_id": cid,
+                            "text": chunk,
+                            "disable_web_page_preview": True,
+                        },
+                        timeout=15,
+                    )
+            except Exception:
+                pass
 
 
 def detect_variant_strict(text):
