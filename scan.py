@@ -2,6 +2,7 @@ import os
 import re
 import time
 import requests
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
 from playwright.sync_api import sync_playwright
 
@@ -11,6 +12,8 @@ CHAT_ID_2 = os.environ.get("CHAT_ID_2", "").strip()
 MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
 
 MAX_PRICE = 250.0
+MAX_RUNTIME_SEC = 720  # ۱۲ دقیقه
+WORKERS = 4  # تعداد تب/صفحه هم‌زمان برای افزایش سرعت بررسی
 
 PRIORITY_GEMS = {
     "creator's light",
@@ -138,7 +141,7 @@ def fetch_api_listings():
                 if isinstance(rows, list):
                     valid_rows = [r for r in rows if isinstance(r, dict)]
                     valid_rows.sort(key=lambda r: normalize_api_price(r.get("price"), cur))
-                    for row in valid_rows[:120]:
+                    for row in valid_rows:
                         price_val = normalize_api_price(row.get("price"), cur)
                         if price_val >= 999999.0 or price_val > MAX_PRICE:
                             continue
@@ -179,31 +182,20 @@ def extract_all_prismatic_gems(full_body_text):
 
 
 def build_targets(api_listings):
-    by_variant = {}
-    for item in api_listings:
-        by_variant.setdefault(item["variant"], []).append(item)
-
     selected = []
     seen_urls = set()
-    for _, items in by_variant.items():
-        for it in items[:100]:
-            if it["url"] not in seen_urls:
-                seen_urls.add(it["url"])
-                selected.append(it)
+    for it in api_listings:
+        if it["url"] not in seen_urls:
+            seen_urls.add(it["url"])
+            selected.append(it)
 
     selected.sort(key=lambda x: x["price"])
     return selected
 
 
-def scan_market():
-    start_time = time.time()
-    max_runtime_sec = 480
-
-    api_listings = fetch_api_listings()
-    raw_candidates = []
-    checked_count = 0
-
-    targets = build_targets(api_listings)
+def scan_chunk(chunk_items, start_time):
+    local_candidates = []
+    local_checked = 0
 
     try:
         with sync_playwright() as p:
@@ -219,23 +211,43 @@ def scan_market():
             page = context.new_page()
             page.set_default_timeout(10000)
 
-            for item in targets:
-                if time.time() - start_time > max_runtime_sec:
+            for item in chunk_items:
+                if time.time() - start_time > MAX_RUNTIME_SEC:
                     break
                 try:
                     page.goto(item["url"], wait_until="domcontentloaded", timeout=8000)
                     page.wait_for_timeout(450)
-                    checked_count += 1
+                    local_checked += 1
                     body_text = page.inner_text("body")
                     gems = extract_all_prismatic_gems(body_text)
                     for g in gems:
-                        raw_candidates.append((item["price"], item["variant"], g, item["url"]))
+                        local_candidates.append((item["price"], item["variant"], g, item["url"]))
                 except Exception:
                     continue
 
             browser.close()
     except Exception:
         pass
+
+    return local_checked, local_candidates
+
+
+def scan_market():
+    start_time = time.time()
+
+    api_listings = fetch_api_listings()
+    raw_candidates = []
+    checked_count = 0
+
+    targets = build_targets(api_listings)
+    if targets:
+        chunks = [targets[i::WORKERS] for i in range(WORKERS) if targets[i::WORKERS]]
+        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+            futures = [pool.submit(scan_chunk, ch, start_time) for ch in chunks]
+            for fut in as_completed(futures):
+                c_cnt, c_items = fut.result()
+                checked_count += c_cnt
+                raw_candidates.extend(c_items)
 
     cheapest_by_gem = {}
     for price_val, variant, gem_name, item_url in raw_candidates:
@@ -249,12 +261,14 @@ def scan_market():
 
     if not found:
         send_telegram(
-            f"ℹ️ اسکن انجام شد (<b>{len(api_listings)}</b> آگهی از API، <b>{checked_count}</b> آیتم بررسی‌شده در {elapsed} ثانیه | API: {api_status})، "
+            f"ℹ️ اسکن انجام شد (<b>{checked_count}/{len(targets)}</b> آگهی زیر ${int(MAX_PRICE)} در {elapsed} ثانیه | API: {api_status})، "
             f"اما جمی پیدا نشد."
         )
         return
 
-    lines = [f"💎 <b>ارزان‌ترین جم‌های پیدا‌شده ({len(found)} مورد | API: {api_status}):</b>\n"]
+    lines = [
+        f"💎 <b>ارزان‌ترین جم‌های پیدا‌شده ({len(found)} مورد | بررسی {checked_count}/{len(targets)} زیر ${int(MAX_PRICE)}):</b>\n"
+    ]
     for idx, (price, variant, gem, link) in enumerate(found, 1):
         p_str = f"${price}" if price < 999999.0 else "نامشخص"
         badge = "⭐ " if any(p in gem.lower() for p in PRIORITY_GEMS) else ""
