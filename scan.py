@@ -11,7 +11,7 @@ CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 CHAT_ID_2 = os.environ.get("CHAT_ID_2", "").strip()
 MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
 
-MAX_PRICE = 2500.0  # سقف قیمت به دلار (قابل تغییر)
+MAX_PRICE = 5000.0  # سقف قیمت به دلار (قابل تغییر)
 MAX_RUNTIME_SEC = 840  # ۱۴ دقیقه
 WORKERS = 4  # تعداد تب/صفحه هم‌زمان برای افزایش سرعت بررسی
 
@@ -189,96 +189,4 @@ def build_targets(api_listings):
             seen_urls.add(it["url"])
             selected.append(it)
 
-    selected.sort(key=lambda x: x["price"])
-    return selected
-
-
-def scan_chunk(chunk_items, start_time):
-    local_candidates = []
-    local_checked = 0
-
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
-            )
-            context = browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-                viewport={"width": 1366, "height": 900},
-                locale="en-US",
-            )
-            page = context.new_page()
-            page.set_default_timeout(10000)
-
-            for item in chunk_items:
-                if time.time() - start_time > MAX_RUNTIME_SEC:
-                    break
-                try:
-                    page.goto(item["url"], wait_until="domcontentloaded", timeout=8000)
-                    page.wait_for_timeout(450)
-                    local_checked += 1
-                    body_text = page.inner_text("body")
-                    gems = extract_all_prismatic_gems(body_text)
-                    for g in gems:
-                        local_candidates.append((item["price"], item["variant"], g, item["url"]))
-                except Exception:
-                    continue
-
-            browser.close()
-    except Exception:
-        pass
-
-    return local_checked, local_candidates
-
-
-def scan_market():
-    start_time = time.time()
-
-    api_listings = fetch_api_listings()
-    raw_candidates = []
-    checked_count = 0
-
-    targets = build_targets(api_listings)
-    if targets:
-        chunks = [targets[i::WORKERS] for i in range(WORKERS) if targets[i::WORKERS]]
-        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
-            futures = [pool.submit(scan_chunk, ch, start_time) for ch in chunks]
-            for fut in as_completed(futures):
-                c_cnt, c_items = fut.result()
-                checked_count += c_cnt
-                raw_candidates.extend(c_items)
-
-    cheapest_by_gem = {}
-    for price_val, variant, gem_name, item_url in raw_candidates:
-        key = gem_name.lower()
-        if key not in cheapest_by_gem or price_val < cheapest_by_gem[key][0]:
-            cheapest_by_gem[key] = (price_val, variant, gem_name, item_url)
-
-    found = sorted(cheapest_by_gem.values(), key=lambda x: x[0])
-    elapsed = int(time.time() - start_time)
-    api_status = "فعال" if MARKET_API_KEY else "غیرفعال"
-
-    if not found:
-        send_telegram(
-            f"ℹ️ اسکن انجام شد (<b>{checked_count}/{len(targets)}</b> آگهی زیر ${int(MAX_PRICE)} در {elapsed} ثانیه | API: {api_status})، "
-            f"اما جمی پیدا نشد."
-        )
-        return
-
-    lines = [
-        f"💎 <b>ارزان‌ترین جم‌های پیدا‌شده ({len(found)} مورد | بررسی {checked_count}/{len(targets)} زیر ${int(MAX_PRICE)}):</b>\n"
-    ]
-    for idx, (price, variant, gem, link) in enumerate(found, 1):
-        p_str = f"${price}" if price < 999999.0 else "نامشخص"
-        badge = "⭐ " if any(p in gem.lower() for p in PRIORITY_GEMS) else ""
-        lines.append(
-            f"{idx}. {badge}<b>{gem}</b> [{variant}] — قیمت: <code>{p_str}</code>\n"
-            f"🔗 <a href='{link}'>خرید سریع</a>\n"
-        )
-
-    send_telegram("\n".join(lines))
-
-
-if __name__ == "__main__":
-    scan_market()
+    selected.sort(key
