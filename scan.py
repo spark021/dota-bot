@@ -2,6 +2,7 @@ import os
 import re
 import time
 import requests
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
 from playwright.sync_api import sync_playwright
 
@@ -11,8 +12,8 @@ CHAT_ID_2 = os.environ.get("CHAT_ID_2", "").strip()
 MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
 
 MAX_PRICE = 5000.0  # سقف قیمت به دلار (قابل تغییر)
-MAX_RUNTIME_SEC = 840  # سقف ایمن ۱۴ دقیقه
-TABS_COUNT = 5  # تعداد تب در یک مرورگر واحد برای سرعت بالا
+MAX_RUNTIME_SEC = 840  # ۱۴ دقیقه
+WORKERS = 4  # ۴ مرورگر هم‌زمان مثل قبل
 
 PRIORITY_GEMS = {
     "creator's light",
@@ -131,7 +132,7 @@ def fetch_api_listings():
                 "https://market.dota2.net/api/v2/search-item-by-hash-name-specific",
                 params={"key": MARKET_API_KEY, "hash_name": h_name},
                 headers=headers,
-                timeout=10,
+                timeout=12,
             )
             if resp.status_code == 200:
                 payload = resp.json()
@@ -192,6 +193,45 @@ def build_targets(api_listings):
     return selected
 
 
+def scan_chunk(chunk_items, start_time):
+    local_candidates = []
+    local_checked = 0
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+            )
+            context = browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                viewport={"width": 1366, "height": 900},
+                locale="en-US",
+            )
+            page = context.new_page()
+            page.set_default_timeout(10000)
+
+            for item in chunk_items:
+                if time.time() - start_time > MAX_RUNTIME_SEC:
+                    break
+                try:
+                    page.goto(item["url"], wait_until="domcontentloaded", timeout=8000)
+                    page.wait_for_timeout(450)
+                    local_checked += 1
+                    body_text = page.inner_text("body")
+                    gems = extract_all_prismatic_gems(body_text)
+                    for g in gems:
+                        local_candidates.append((item["price"], item["variant"], g, item["url"]))
+                except Exception:
+                    continue
+
+            browser.close()
+    except Exception:
+        pass
+
+    return local_checked, local_candidates
+
+
 def scan_market():
     start_time = time.time()
 
@@ -200,64 +240,14 @@ def scan_market():
     checked_count = 0
 
     targets = build_targets(api_listings)
-
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-blink-features=AutomationControlled",
-                ],
-            )
-            context = browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-                viewport={"width": 1280, "height": 800},
-                locale="en-US",
-            )
-
-            def block_heavy_resources(route):
-                if route.request.resource_type in ("image", "media", "font"):
-                    route.abort()
-                else:
-                    route.continue_()
-
-            context.route("**/*", block_heavy_resources)
-
-            pages = [context.new_page() for _ in range(max(1, TABS_COUNT))]
-            for pg in pages:
-                pg.set_default_timeout(6500)
-
-            for i in range(0, len(targets), len(pages)):
-                if time.time() - start_time > MAX_RUNTIME_SEC:
-                    break
-
-                batch = targets[i : i + len(pages)]
-                for pg, item in zip(pages, batch):
-                    if time.time() - start_time > MAX_RUNTIME_SEC:
-                        break
-                    try:
-                        pg.goto(item["url"], wait_until="domcontentloaded", timeout=5500)
-                    except Exception:
-                        pass
-
-                for pg, item in zip(pages, batch):
-                    if time.time() - start_time > MAX_RUNTIME_SEC:
-                        break
-                    try:
-                        pg.wait_for_timeout(250)
-                        checked_count += 1
-                        body_text = pg.inner_text("body")
-                        gems = extract_all_prismatic_gems(body_text)
-                        for g in gems:
-                            raw_candidates.append((item["price"], item["variant"], g, item["url"]))
-                    except Exception:
-                        continue
-
-            browser.close()
-    except Exception as e:
-        print(f"Playwright error: {e}")
+    if targets:
+        chunks = [targets[i::WORKERS] for i in range(WORKERS) if targets[i::WORKERS]]
+        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+            futures = [pool.submit(scan_chunk, ch, start_time) for ch in chunks]
+            for fut in as_completed(futures):
+                c_cnt, c_items = fut.result()
+                checked_count += c_cnt
+                raw_candidates.extend(c_items)
 
     cheapest_by_gem = {}
     for price_val, variant, gem_name, item_url in raw_candidates:
