@@ -11,8 +11,8 @@ CHAT_ID_2 = os.environ.get("CHAT_ID_2", "").strip()
 MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
 
 MAX_PRICE = 5000.0  # سقف قیمت به دلار (قابل تغییر)
-MAX_RUNTIME_SEC = 840  # ۱۴ دقیقه
-TABS_COUNT = 3  # تعداد تب در یک مرورگر واحد (پایدارتر از چند مرورگر هم‌زمان)
+MAX_RUNTIME_SEC = 840  # سقف ایمن ۱۴ دقیقه
+TABS_COUNT = 5  # تعداد تب در یک مرورگر واحد برای سرعت بالا
 
 PRIORITY_GEMS = {
     "creator's light",
@@ -131,7 +131,7 @@ def fetch_api_listings():
                 "https://market.dota2.net/api/v2/search-item-by-hash-name-specific",
                 params={"key": MARKET_API_KEY, "hash_name": h_name},
                 headers=headers,
-                timeout=12,
+                timeout=10,
             )
             if resp.status_code == 200:
                 payload = resp.json()
@@ -213,12 +213,21 @@ def scan_market():
             )
             context = browser.new_context(
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-                viewport={"width": 1366, "height": 900},
+                viewport={"width": 1280, "height": 800},
                 locale="en-US",
             )
+
+            def block_heavy_resources(route):
+                if route.request.resource_type in ("image", "media", "font"):
+                    route.abort()
+                else:
+                    route.continue_()
+
+            context.route("**/*", block_heavy_resources)
+
             pages = [context.new_page() for _ in range(max(1, TABS_COUNT))]
             for pg in pages:
-                pg.set_default_timeout(10000)
+                pg.set_default_timeout(6500)
 
             for i in range(0, len(targets), len(pages)):
                 if time.time() - start_time > MAX_RUNTIME_SEC:
@@ -229,7 +238,7 @@ def scan_market():
                     if time.time() - start_time > MAX_RUNTIME_SEC:
                         break
                     try:
-                        pg.goto(item["url"], wait_until="domcontentloaded", timeout=8500)
+                        pg.goto(item["url"], wait_until="domcontentloaded", timeout=5500)
                     except Exception:
                         pass
 
@@ -237,7 +246,7 @@ def scan_market():
                     if time.time() - start_time > MAX_RUNTIME_SEC:
                         break
                     try:
-                        pg.wait_for_timeout(550)
+                        pg.wait_for_timeout(250)
                         checked_count += 1
                         body_text = pg.inner_text("body")
                         gems = extract_all_prismatic_gems(body_text)
@@ -245,8 +254,6 @@ def scan_market():
                             raw_candidates.append((item["price"], item["variant"], g, item["url"]))
                     except Exception:
                         continue
-
-                time.sleep(0.15)
 
             browser.close()
     except Exception as e:
