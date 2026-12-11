@@ -11,8 +11,8 @@ CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 CHAT_ID_2 = os.environ.get("CHAT_ID_2", "").strip()
 MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
 
-MAX_PRICE = 250.0
-MAX_RUNTIME_SEC = 720  # ۱۲ دقیقه
+MAX_PRICE = 2500.0  # سقف قیمت به دلار (قابل تغییر)
+MAX_RUNTIME_SEC = 840  # ۱۴ دقیقه
 WORKERS = 4  # تعداد تب/صفحه هم‌زمان برای افزایش سرعت بررسی
 
 PRIORITY_GEMS = {
