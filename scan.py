@@ -13,7 +13,7 @@ MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
 
 MAX_PRICE = 5000.0  # سقف قیمت به دلار (قابل تغییر)
 MAX_DISPLAY_PRICE = 800.0  # سقف آیتم‌های نمایش داده‌شده در گزارش تلگرام
-MAX_TELEGRAM_MESSAGE_LENGTH = 4096
+MAX_TELEGRAM_MESSAGE_LENGTH = 4050
 MAX_RUNTIME_SEC = 840  # ۱۴ دقیقه
 WORKERS = 4  # ۴ مرورگر هم‌زمان مثل قبل
 PAGE_RETRY_WAIT_MS = 1200
@@ -58,7 +58,8 @@ def send_telegram(text):
     chunks = []
     current = ""
     for line in clean_text.splitlines(keepends=True):
-        if len(current) + len(line) > MAX_TELEGRAM_MESSAGE_LENGTH and current:
+        visible_text = re.sub(r"<[^>]*>", "", current + line)
+        if len(visible_text) > MAX_TELEGRAM_MESSAGE_LENGTH and current:
             chunks.append(current)
             current = line
         else:
@@ -439,14 +440,12 @@ def scan_market():
         return
 
     lines = [
-        f"💎 <b>ارزان‌ترین جم‌های زیر ${int(MAX_DISPLAY_PRICE)} ({len(found)} مورد | بررسی {checked_count}/{len(targets)} آگهی):</b>\n"
+        f"💎 زیر ${int(MAX_DISPLAY_PRICE)} ({len(found)} | {checked_count}/{len(targets)}):"
     ]
     for price, variant, gem, link in found:
-        p_str = f"${price}" if price < 999999.0 else "نامشخص"
+        p_str = f"${price:.2f}".rstrip("0").rstrip(".") if price < 999999.0 else "نامشخص"
         badge = "⭐ " if any(p in gem.lower() for p in PRIORITY_GEMS) else ""
-        lines.append(
-            f"{badge}<a href='{link}'>{gem}</a> [{variant}] — <code>{p_str}</code>"
-        )
+        lines.append(f"{badge}<a href='{link}'>{gem}</a> [{variant}] — {p_str}")
 
     send_telegram("\n".join(lines))
 
