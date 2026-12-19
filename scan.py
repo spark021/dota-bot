@@ -13,6 +13,7 @@ MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
 
 MAX_PRICE = 5000.0  # سقف قیمت به دلار (قابل تغییر)
 MAX_DISPLAY_PRICE = 800.0  # سقف آیتم‌های نمایش داده‌شده در گزارش تلگرام
+MAX_TELEGRAM_MESSAGE_LENGTH = 4096
 MAX_RUNTIME_SEC = 840  # ۱۴ دقیقه
 WORKERS = 4  # ۴ مرورگر هم‌زمان مثل قبل
 PAGE_RETRY_WAIT_MS = 1200
@@ -22,8 +23,11 @@ PRIORITY_GEMS = {
     "rubiline",
     "plushy shag",
     "cursed black",
-    "explosive burst",
     "legacy",
+    "ships in the night",
+    "miasmatic grey",
+    "dungeon doom",
+    "earth green",
 }
 
 VARIANTS = [
@@ -54,7 +58,7 @@ def send_telegram(text):
     chunks = []
     current = ""
     for line in clean_text.splitlines(keepends=True):
-        if len(current) + len(line) > 3800 and current:
+        if len(current) + len(line) > MAX_TELEGRAM_MESSAGE_LENGTH and current:
             chunks.append(current)
             current = line
         else:
