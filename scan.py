@@ -12,8 +12,10 @@ CHAT_ID_2 = os.environ.get("CHAT_ID_2", "").strip()
 MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
 
 MAX_PRICE = 5000.0  # سقف قیمت به دلار (قابل تغییر)
+MAX_DISPLAY_PRICE = 800.0  # سقف آیتم‌های نمایش داده‌شده در گزارش تلگرام
 MAX_RUNTIME_SEC = 840  # ۱۴ دقیقه
 WORKERS = 4  # ۴ مرورگر هم‌زمان مثل قبل
+PAGE_RETRY_WAIT_MS = 1200
 
 PRIORITY_GEMS = {
     "creator's light",
@@ -101,10 +103,13 @@ def normalize_api_price(raw_price, currency="USD"):
             return 999999.0
         cur = str(currency).upper()
         if cur in ("USD", "EUR"):
-            return round(val / 1000.0, 3)
+            # API payloads may contain cents or a decimal dollar/euro value.
+            if val >= 10000:
+                val /= 1000.0
+            return round(val, 3)
         if cur == "RUB":
             return round(val / 100.0, 3)
-        if val > 5000:
+        if val >= 10000:
             return round(val / 1000.0, 3)
         return round(val, 3)
     except Exception:
@@ -151,7 +156,16 @@ def fetch_api_listings():
                             "variant": variant,
                             "url": url,
                         })
-        except Exception:
+            else:
+                print(
+                    f"API classification: http={resp.status_code} "
+                    f"hash_name={h_name!r}"
+                )
+        except Exception as exc:
+            print(
+                f"API classification: request-error "
+                f"hash_name={h_name!r} error={exc.__class__.__name__}: {exc}"
+            )
             continue
 
     listings.sort(key=lambda x: x["price"])
@@ -196,6 +210,43 @@ def build_targets(api_listings):
 def scan_chunk(chunk_items, start_time):
     local_candidates = []
     local_checked = 0
+    local_statuses = {
+        "gems": 0,
+        "genuinely_empty": 0,
+        "timeout": 0,
+        "challenge": 0,
+        "error": 0,
+    }
+
+    def classify_page(status_code, body_text):
+        lower_text = (body_text or "").lower()
+        challenge_markers = (
+            "captcha",
+            "challenge",
+            "cloudflare",
+            "just a moment",
+            "rate limit",
+            "too many requests",
+            "доступ ограничен",
+        )
+        if status_code in (403, 429) or any(marker in lower_text for marker in challenge_markers):
+            return "challenge"
+        return None
+
+    def read_page(page, item):
+        status_code = None
+        body_text = ""
+        try:
+            response = page.goto(item["url"], wait_until="domcontentloaded", timeout=8000)
+            status_code = response.status if response else None
+            page.wait_for_timeout(450)
+            body_text = page.inner_text("body")
+            return status_code, body_text, None
+        except Exception as exc:
+            exc_name = exc.__class__.__name__.lower()
+            if "timeout" in exc_name:
+                return status_code, body_text, "timeout"
+            return status_code, body_text, "error"
 
     try:
         with sync_playwright() as p:
@@ -214,22 +265,85 @@ def scan_chunk(chunk_items, start_time):
             for item in chunk_items:
                 if time.time() - start_time > MAX_RUNTIME_SEC:
                     break
-                try:
-                    page.goto(item["url"], wait_until="domcontentloaded", timeout=8000)
-                    page.wait_for_timeout(450)
-                    local_checked += 1
-                    body_text = page.inner_text("body")
-                    gems = extract_all_prismatic_gems(body_text)
+                local_checked += 1
+                status_code, body_text, read_error = read_page(page, item)
+                if read_error:
+                    page.wait_for_timeout(PAGE_RETRY_WAIT_MS)
+                    retry_status, retry_body, retry_error = read_page(page, item)
+                    if retry_error:
+                        local_statuses[retry_error] += 1
+                        print(
+                            f"Page classification: {retry_error} after retry "
+                            f"url={item['url']} status={retry_status}"
+                        )
+                        continue
+                    status_code = retry_status
+                    body_text = retry_body
+                    read_error = None
+
+                classification = classify_page(status_code, body_text)
+                gems = extract_all_prismatic_gems(body_text)
+
+                if classification:
+                    page.wait_for_timeout(PAGE_RETRY_WAIT_MS)
+                    retry_status, retry_body, retry_error = read_page(page, item)
+                    if retry_error:
+                        local_statuses[retry_error] += 1
+                        print(
+                            f"Page classification: {retry_error} after challenge retry "
+                            f"url={item['url']} status={retry_status}"
+                        )
+                    else:
+                        retry_classification = classify_page(retry_status, retry_body)
+                        retry_gems = extract_all_prismatic_gems(retry_body)
+                        if retry_classification:
+                            local_statuses["challenge"] += 1
+                            print(
+                                f"Page classification: challenge/rate-limit after retry "
+                                f"url={item['url']} status={retry_status}"
+                            )
+                        elif retry_gems:
+                            local_statuses["gems"] += 1
+                            for g in retry_gems:
+                                local_candidates.append((item["price"], item["variant"], g, item["url"]))
+                        else:
+                            local_statuses["genuinely_empty"] += 1
+                elif gems:
+                    local_statuses["gems"] += 1
                     for g in gems:
                         local_candidates.append((item["price"], item["variant"], g, item["url"]))
-                except Exception:
-                    continue
+                else:
+                    page.wait_for_timeout(PAGE_RETRY_WAIT_MS)
+                    retry_status, retry_body, retry_error = read_page(page, item)
+                    if retry_error:
+                        local_statuses[retry_error] += 1
+                        print(
+                            f"Page classification: {retry_error} after retry "
+                            f"url={item['url']} status={retry_status}"
+                        )
+                        continue
+
+                    retry_classification = classify_page(retry_status, retry_body)
+                    retry_gems = extract_all_prismatic_gems(retry_body)
+                    if retry_classification:
+                        local_statuses["challenge"] += 1
+                        print(
+                            f"Page classification: challenge/rate-limit after retry "
+                            f"url={item['url']} status={retry_status}"
+                        )
+                    elif retry_gems:
+                        local_statuses["gems"] += 1
+                        for g in retry_gems:
+                            local_candidates.append((item["price"], item["variant"], g, item["url"]))
+                    else:
+                        local_statuses["genuinely_empty"] += 1
 
             browser.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        local_statuses["error"] += 1
+        print(f"Browser classification: browser-error {exc.__class__.__name__}: {exc}")
 
-    return local_checked, local_candidates
+    return local_checked, local_candidates, local_statuses
 
 
 def scan_market():
@@ -238,6 +352,13 @@ def scan_market():
     api_listings = fetch_api_listings()
     raw_candidates = []
     checked_count = 0
+    scan_statuses = {
+        "gems": 0,
+        "genuinely_empty": 0,
+        "timeout": 0,
+        "challenge": 0,
+        "error": 0,
+    }
 
     targets = build_targets(api_listings)
     if targets:
@@ -245,36 +366,82 @@ def scan_market():
         with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
             futures = [pool.submit(scan_chunk, ch, start_time) for ch in chunks]
             for fut in as_completed(futures):
-                c_cnt, c_items = fut.result()
+                try:
+                    c_cnt, c_items, c_statuses = fut.result()
+                except Exception as exc:
+                    c_cnt, c_items, c_statuses = 0, [], {
+                        "gems": 0,
+                        "genuinely_empty": 0,
+                        "timeout": 0,
+                        "challenge": 0,
+                        "error": 1,
+                    }
+                    print(f"Worker classification: error {exc.__class__.__name__}: {exc}")
                 checked_count += c_cnt
                 raw_candidates.extend(c_items)
+                for status_name, count in c_statuses.items():
+                    scan_statuses[status_name] += count
 
     cheapest_by_gem = {}
+    all_cheapest_by_gem = {}
     for price_val, variant, gem_name, item_url in raw_candidates:
         key = gem_name.lower()
+        if key not in all_cheapest_by_gem or price_val < all_cheapest_by_gem[key][0]:
+            all_cheapest_by_gem[key] = (price_val, variant, gem_name, item_url)
+        if price_val > MAX_DISPLAY_PRICE:
+            continue
         if key not in cheapest_by_gem or price_val < cheapest_by_gem[key][0]:
             cheapest_by_gem[key] = (price_val, variant, gem_name, item_url)
 
     found = sorted(cheapest_by_gem.values(), key=lambda x: x[0])
     elapsed = int(time.time() - start_time)
     api_status = "فعال" if MARKET_API_KEY else "غیرفعال"
+    suspicious_count = scan_statuses["timeout"] + scan_statuses["challenge"] + scan_statuses["error"]
+    complete_scan = checked_count == len(targets)
+    confirmed_empty = complete_scan and suspicious_count == 0
+
+    print(
+        "Scan summary: "
+        f"checked={checked_count}/{len(targets)} elapsed={elapsed}s "
+        f"gems={scan_statuses['gems']} genuinely_empty={scan_statuses['genuinely_empty']} "
+        f"timeout={scan_statuses['timeout']} challenge={scan_statuses['challenge']} "
+        f"error={scan_statuses['error']} found_under_800={len(found)}"
+    )
 
     if not found:
-        send_telegram(
-            f"ℹ️ اسکن انجام شد (<b>{checked_count}/{len(targets)}</b> آگهی زیر ${int(MAX_PRICE)} در {elapsed} ثانیه | API: {api_status})، "
-            f"اما جمی پیدا نشد."
-        )
+        if not targets:
+            send_telegram(
+                f"⚠️ <b>نتیجه اسکن نامعتبر است</b> "
+                f"(هیچ آگهی قابل اسکن دریافت نشد در {elapsed} ثانیه | API: {api_status}). "
+                f"عدم مشاهده جم تأیید نشده است."
+            )
+        elif all_cheapest_by_gem:
+            send_telegram(
+                f"ℹ️ جمی پیدا شد، اما هیچ آیتم زیر ${int(MAX_DISPLAY_PRICE)} وجود ندارد "
+                f"(<b>{checked_count}/{len(targets)}</b> آگهی در {elapsed} ثانیه)."
+            )
+        elif confirmed_empty:
+            send_telegram(
+                f"ℹ️ اسکن تأیید شد (<b>{checked_count}/{len(targets)}</b> آگهی زیر ${int(MAX_PRICE)} "
+                f"در {elapsed} ثانیه | API: {api_status})، اما جمی پیدا نشد."
+            )
+        else:
+            send_telegram(
+                f"⚠️ <b>نتیجه اسکن مشکوک است</b> "
+                f"({checked_count}/{len(targets)} آگهی بررسی شد؛ "
+                f"{suspicious_count} تایم‌اوت/چالش/خطا در {elapsed} ثانیه | API: {api_status}). "
+                f"عدم مشاهده جم تأیید نشده است."
+            )
         return
 
     lines = [
-        f"💎 <b>ارزان‌ترین جم‌های پیدا‌شده ({len(found)} مورد | بررسی {checked_count}/{len(targets)} زیر ${int(MAX_PRICE)}):</b>\n"
+        f"💎 <b>ارزان‌ترین جم‌های زیر ${int(MAX_DISPLAY_PRICE)} ({len(found)} مورد | بررسی {checked_count}/{len(targets)} آگهی):</b>\n"
     ]
-    for idx, (price, variant, gem, link) in enumerate(found, 1):
+    for price, variant, gem, link in found:
         p_str = f"${price}" if price < 999999.0 else "نامشخص"
         badge = "⭐ " if any(p in gem.lower() for p in PRIORITY_GEMS) else ""
         lines.append(
-            f"{idx}. {badge}<b>{gem}</b> [{variant}] — قیمت: <code>{p_str}</code>\n"
-            f"🔗 <a href='{link}'>خرید سریع</a>\n"
+            f"{badge}<a href='{link}'>{gem}</a> [{variant}] — <code>{p_str}</code>"
         )
 
     send_telegram("\n".join(lines))
