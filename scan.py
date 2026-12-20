@@ -178,6 +178,7 @@ def load_alert_state():
             "alerts": {"plushy shag": 140.0},
             "display_max": MAX_DISPLAY_PRICE,
             "last_update_id": 0,
+            "processed_command_messages": [],
         }
         save_alert_state(state)
         return state
@@ -189,6 +190,7 @@ def load_alert_state():
     try:
         display_max = float(state["display_max"])
         last_update_id = int(state["last_update_id"])
+        processed_command_messages = state.get("processed_command_messages", [])
         alerts = {
             str(name).strip().casefold(): float(price)
             for name, price in state["alerts"].items()
@@ -197,12 +199,17 @@ def load_alert_state():
         raise ValueError(f"Invalid alert state values in {ALERTS_FILE}") from exc
     if not math.isfinite(display_max) or display_max <= 0 or last_update_id < 0:
         raise ValueError(f"Invalid display_max or last_update_id in {ALERTS_FILE}")
+    if not isinstance(processed_command_messages, list) or any(
+        not isinstance(message_key, str) for message_key in processed_command_messages
+    ):
+        raise ValueError(f"Invalid processed_command_messages in {ALERTS_FILE}")
     if any(not name or not math.isfinite(price) or price <= 0 for name, price in alerts.items()):
         raise ValueError(f"Invalid alert name or price in {ALERTS_FILE}")
     return {
         "alerts": alerts,
         "display_max": display_max,
         "last_update_id": last_update_id,
+        "processed_command_messages": processed_command_messages,
     }
 
 
@@ -216,11 +223,12 @@ def process_telegram_commands():
     if not allowed_chat_ids:
         return
 
+    offset = ALERT_STATE["last_update_id"] + 1
     get_updates_start = time.monotonic()
     try:
         response = HTTP_SESSION.get(
             f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates",
-            params={"offset": ALERT_STATE["last_update_id"] + 1, "timeout": 0},
+            params={"offset": offset, "timeout": 0},
             timeout=(3, 8),
         )
         response.raise_for_status()
@@ -230,6 +238,7 @@ def process_telegram_commands():
         return
     finally:
         add_run_timing("getUpdates", time.monotonic() - get_updates_start)
+    print(f"Telegram getUpdates requested: offset={offset}")
     if not isinstance(payload, dict) or not payload.get("ok"):
         print("Telegram getUpdates returned an invalid response")
         return
@@ -264,14 +273,11 @@ def process_telegram_commands():
 
     max_update_id = max(seen_update_ids)
     new_updates.sort(key=lambda update: update["update_id"])
-    ALERT_STATE["last_update_id"] = max_update_id
-    save_alert_state(ALERT_STATE)
-    print(
-        f"Telegram updates persisted: count={len(new_updates)} "
-        f"skipped={duplicate_count} last_update_id={max_update_id}"
-    )
-
     pending_replies = []
+    processed_command_messages = ALERT_STATE["processed_command_messages"]
+    processed_message_keys = set(processed_command_messages)
+    new_processed_message_keys = []
+    duplicate_command_count = 0
     for update in new_updates:
         message = update.get("message") or update.get("edited_message")
         if not isinstance(message, dict):
@@ -284,6 +290,15 @@ def process_telegram_commands():
             continue
         text = message.get("text", "")
         if not isinstance(text, str) or not text.startswith("/"):
+            continue
+        message_id = message.get("message_id")
+        message_key = (
+            f"{chat_id}:{message_id}"
+            if type(message_id) is int
+            else f"{chat_id}:update:{update['update_id']}"
+        )
+        if message_key in processed_message_keys:
+            duplicate_command_count += 1
             continue
 
         match = re.match(
@@ -358,10 +373,18 @@ def process_telegram_commands():
 
         if reply:
             pending_replies.append((chat_id, reply))
+            processed_message_keys.add(message_key)
+            new_processed_message_keys.append(message_key)
 
     ALERT_STATE["last_update_id"] = max_update_id
+    ALERT_STATE["processed_command_messages"] = (
+        processed_command_messages + new_processed_message_keys
+    )[-256:]
     save_alert_state(ALERT_STATE)
-    print(f"Telegram commands completed: last_update_id={max_update_id}")
+    print(
+        f"Telegram commands completed: last_update_id={max_update_id} "
+        f"replies={len(pending_replies)} duplicate_commands={duplicate_command_count}"
+    )
     for chat_id, reply in pending_replies:
         send_telegram(reply, chat_ids=[chat_id])
 

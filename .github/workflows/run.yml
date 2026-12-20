@@ -19,6 +19,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -35,10 +37,10 @@ jobs:
       - name: Commit and push alert state
         if: always()
         run: |
-          if ! git diff --quiet -- alerts.json; then
+          git add alerts.json
+          if ! git diff --cached --quiet -- alerts.json; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add alerts.json
             git commit -m "Update Telegram alert state"
             for attempt in 1 2 3; do
               git pull --rebase --autostash origin main
