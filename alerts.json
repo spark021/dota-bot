@@ -1,7 +1,14 @@
 {
   "alerts": {
-    "plushy shag": 140.0
+    "plushy shag": 150.0,
+    "rubiline": 145.0,
+    "creator's light": 150.0,
+    "cursed black": 150.0,
+    "earth green": 40.0,
+    "miasmatic grey": 30.0,
+    "dungeon doom": 30.0,
+    "ships in the night": 30.0
   },
-  "display_max": 800.0,
-  "last_update_id": 742835531
+  "display_max": 801.0,
+  "last_update_id": 742835543
 }
