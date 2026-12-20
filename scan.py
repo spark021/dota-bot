@@ -223,16 +223,40 @@ def process_telegram_commands():
         print("Telegram getUpdates result is not a list")
         return
 
-    state_changed = False
-    max_update_id = ALERT_STATE["last_update_id"]
-    pending_replies = []
+    previous_update_id = ALERT_STATE["last_update_id"]
+    new_updates = []
+    seen_update_ids = set()
+    duplicate_count = 0
     for update in updates:
         if not isinstance(update, dict):
             continue
         update_id = update.get("update_id")
-        if isinstance(update_id, int):
-            max_update_id = max(max_update_id, update_id)
+        if (
+            type(update_id) is not int
+            or update_id <= previous_update_id
+            or update_id in seen_update_ids
+        ):
+            duplicate_count += 1
+            continue
+        seen_update_ids.add(update_id)
+        new_updates.append(update)
 
+    if not new_updates:
+        if duplicate_count:
+            print(f"Telegram update dedup: skipped {duplicate_count} already-processed updates")
+        return
+
+    max_update_id = max(seen_update_ids)
+    new_updates.sort(key=lambda update: update["update_id"])
+    ALERT_STATE["last_update_id"] = max_update_id
+    save_alert_state(ALERT_STATE)
+    print(
+        f"Telegram updates persisted: count={len(new_updates)} "
+        f"skipped={duplicate_count} last_update_id={max_update_id}"
+    )
+
+    pending_replies = []
+    for update in new_updates:
         message = update.get("message") or update.get("edited_message")
         if not isinstance(message, dict):
             continue
@@ -273,7 +297,6 @@ def process_telegram_commands():
                     else:
                         ALERT_STATE["alerts"][gem_name] = price
                         reply = f"هشدار {html.escape(gem_name)} روی ${price:g} تنظیم شد."
-                        state_changed = True
             else:
                 parts = arguments.rsplit(None, 1)
                 if len(parts) != 2:
@@ -289,7 +312,6 @@ def process_telegram_commands():
                     else:
                         ALERT_STATE["alerts"][gem_name] = price
                         reply = f"هشدار {html.escape(gem_name)} روی ${price:g} تنظیم شد."
-                        state_changed = True
         elif command == "del":
             gem_name = GEM_SLUG_TO_NAME.get(gem_slug) if gem_slug else arguments.casefold()
             if gem_slug and gem_name is None:
@@ -300,7 +322,6 @@ def process_telegram_commands():
                 reply = f"هشداری برای {html.escape(gem_name)} ثبت نشده بود."
             else:
                 reply = f"هشدار {html.escape(gem_name)} حذف شد."
-                state_changed = True
         elif command == "list":
             alert_lines = [
                 f"• {html.escape(name)} — ${price:g}"
@@ -318,16 +339,13 @@ def process_telegram_commands():
             else:
                 ALERT_STATE["display_max"] = display_max
                 reply = f"سقف گزارش روی ${display_max:g} تنظیم شد."
-                state_changed = True
 
         if reply:
             pending_replies.append((chat_id, reply))
 
-    if max_update_id != ALERT_STATE["last_update_id"]:
-        ALERT_STATE["last_update_id"] = max_update_id
-        state_changed = True
-    if state_changed:
-        save_alert_state(ALERT_STATE)
+    ALERT_STATE["last_update_id"] = max_update_id
+    save_alert_state(ALERT_STATE)
+    print(f"Telegram commands completed: last_update_id={max_update_id}")
     for chat_id, reply in pending_replies:
         send_telegram(reply, chat_ids=[chat_id])
 
