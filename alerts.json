@@ -10,5 +10,8 @@
     "ships in the night": 30.0
   },
   "display_max": 801.0,
-  "last_update_id": 742835545
+  "last_update_id": 742835547,
+  "processed_command_messages": [
+    "6361206001:4426"
+  ]
 }
