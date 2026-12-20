@@ -35,6 +35,27 @@ PRIORITY_GEMS = {
     "earth green",
 }
 
+GEM_SLUG_TO_NAME = {
+    "creatorslight": "creator's light",
+    "creators_light": "creator's light",
+    "rubiline": "rubiline",
+    "plushyshag": "plushy shag",
+    "plushy_shag": "plushy shag",
+    "cursedblack": "cursed black",
+    "cursed_black": "cursed black",
+    "legacy": "legacy",
+    "shipsinthenight": "ships in the night",
+    "ships_in_the_night": "ships in the night",
+    "miasmaticgrey": "miasmatic grey",
+    "miasmatic_grey": "miasmatic grey",
+    "dungeondoom": "dungeon doom",
+    "dungeon_doom": "dungeon doom",
+    "earthgreen": "earth green",
+    "earth_green": "earth green",
+    "reflectionsshade": "reflection's shade",
+    "reflections_shade": "reflection's shade",
+}
+
 VARIANTS = [
     ("Autographed", re.compile(r"autographed\s+fractal\s+horns\s+of\s+inner\s+abysm", re.IGNORECASE)),
     ("Inscribed", re.compile(r"inscribed\s+fractal\s+horns\s+of\s+inner\s+abysm", re.IGNORECASE)),
@@ -199,32 +220,55 @@ def process_telegram_commands():
         if not isinstance(text, str) or not text.startswith("/"):
             continue
 
-        match = re.match(r"^/([A-Za-z]+)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$", text.strip(), re.DOTALL)
+        match = re.match(
+            r"^/([A-Za-z]+)(?:_([A-Za-z0-9_]+))?(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$",
+            text.strip(),
+            re.DOTALL,
+        )
         if not match:
             continue
         command = match.group(1).lower()
-        arguments = (match.group(2) or "").strip()
+        gem_slug = (match.group(2) or "").casefold()
+        arguments = (match.group(3) or "").strip()
         reply = None
 
         if command == "set":
-            parts = arguments.rsplit(None, 1)
-            if len(parts) != 2:
-                reply = "استفاده: /set <gem name> <price>"
-            else:
-                gem_name = parts[0].strip().casefold()
-                try:
-                    price = float(parts[1])
-                    if not gem_name or not math.isfinite(price) or price <= 0:
-                        raise ValueError
-                except ValueError:
-                    reply = "نام جم یا قیمت معتبر نیست."
+            if gem_slug:
+                gem_name = GEM_SLUG_TO_NAME.get(gem_slug)
+                if gem_name is None:
+                    reply = f"slug ناشناخته: {html.escape(gem_slug)}"
                 else:
-                    ALERT_STATE["alerts"][gem_name] = price
-                    reply = f"هشدار {html.escape(gem_name)} روی ${price:g} تنظیم شد."
-                    state_changed = True
+                    try:
+                        price = float(arguments)
+                        if not math.isfinite(price) or price <= 0:
+                            raise ValueError
+                    except ValueError:
+                        reply = "استفاده: /set_<gem_slug> <price>"
+                    else:
+                        ALERT_STATE["alerts"][gem_name] = price
+                        reply = f"هشدار {html.escape(gem_name)} روی ${price:g} تنظیم شد."
+                        state_changed = True
+            else:
+                parts = arguments.rsplit(None, 1)
+                if len(parts) != 2:
+                    reply = "استفاده: /set <gem name> <price>"
+                else:
+                    gem_name = parts[0].strip().casefold()
+                    try:
+                        price = float(parts[1])
+                        if not gem_name or not math.isfinite(price) or price <= 0:
+                            raise ValueError
+                    except ValueError:
+                        reply = "نام جم یا قیمت معتبر نیست."
+                    else:
+                        ALERT_STATE["alerts"][gem_name] = price
+                        reply = f"هشدار {html.escape(gem_name)} روی ${price:g} تنظیم شد."
+                        state_changed = True
         elif command == "del":
-            gem_name = arguments.casefold()
-            if not gem_name:
+            gem_name = GEM_SLUG_TO_NAME.get(gem_slug) if gem_slug else arguments.casefold()
+            if gem_slug and gem_name is None:
+                reply = f"slug ناشناخته: {html.escape(gem_slug)}"
+            elif not gem_name:
                 reply = "استفاده: /del <gem name>"
             elif ALERT_STATE["alerts"].pop(gem_name, None) is None:
                 reply = f"هشداری برای {html.escape(gem_name)} ثبت نشده بود."
