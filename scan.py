@@ -1,6 +1,9 @@
 import os
 import re
 import time
+import html
+import json
+import math
 import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
@@ -9,6 +12,7 @@ from playwright.sync_api import sync_playwright
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
 CHAT_ID_2 = os.environ.get("CHAT_ID_2", "").strip()
+ALERT_CHAT_ID = os.environ.get("ALERT_CHAT_ID", "").strip()
 MARKET_API_KEY = os.environ.get("MARKET_API_KEY", "").strip()
 
 MAX_PRICE = 5000.0  # سقف قیمت به دلار (قابل تغییر)
@@ -17,6 +21,7 @@ MAX_TELEGRAM_MESSAGE_LENGTH = 4050
 MAX_RUNTIME_SEC = 840  # ۱۴ دقیقه
 WORKERS = 4  # ۴ مرورگر هم‌زمان مثل قبل
 PAGE_RETRY_WAIT_MS = 1200
+ALERTS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alerts.json")
 
 PRIORITY_GEMS = {
     "creator's light",
@@ -45,11 +50,12 @@ HASH_NAMES = [
 ]
 
 
-def send_telegram(text):
+def send_telegram(text, chat_ids=None, disable_notification=False):
     if not BOT_TOKEN:
         return
-    chat_ids = [cid for cid in (CHAT_ID, CHAT_ID_2) if cid]
-    if not chat_ids:
+    recipients = chat_ids if chat_ids is not None else (CHAT_ID, CHAT_ID_2)
+    recipients = [str(cid) for cid in recipients if str(cid).strip()]
+    if not recipients:
         return
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
@@ -67,7 +73,7 @@ def send_telegram(text):
     if current:
         chunks.append(current)
 
-    for cid in chat_ids:
+    for cid in recipients:
         for chunk in chunks:
             try:
                 resp = requests.post(
@@ -77,21 +83,183 @@ def send_telegram(text):
                         "text": chunk,
                         "parse_mode": "HTML",
                         "disable_web_page_preview": True,
+                        "disable_notification": disable_notification,
                     },
                     timeout=15,
                 )
                 if resp.status_code != 200:
-                    requests.post(
+                    fallback = requests.post(
                         url,
                         data={
                             "chat_id": cid,
                             "text": chunk,
                             "disable_web_page_preview": True,
+                            "disable_notification": disable_notification,
                         },
                         timeout=15,
                     )
-            except Exception:
-                pass
+                    if fallback.status_code != 200:
+                        print(f"Telegram send failed: chat_id={cid} http={fallback.status_code}")
+            except requests.RequestException as exc:
+                print(f"Telegram send failed: chat_id={cid} error={exc}")
+
+
+def save_alert_state(state):
+    temp_path = ALERTS_FILE + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as state_file:
+        json.dump(state, state_file, ensure_ascii=False, indent=2)
+        state_file.write("\n")
+    os.replace(temp_path, ALERTS_FILE)
+
+
+def load_alert_state():
+    if not os.path.exists(ALERTS_FILE):
+        state = {
+            "alerts": {"plushy shag": 140.0},
+            "display_max": MAX_DISPLAY_PRICE,
+            "last_update_id": 0,
+        }
+        save_alert_state(state)
+        return state
+
+    with open(ALERTS_FILE, "r", encoding="utf-8") as state_file:
+        state = json.load(state_file)
+    if not isinstance(state, dict) or not isinstance(state.get("alerts"), dict):
+        raise ValueError(f"Invalid alert state structure in {ALERTS_FILE}")
+    try:
+        display_max = float(state["display_max"])
+        last_update_id = int(state["last_update_id"])
+        alerts = {
+            str(name).strip().casefold(): float(price)
+            for name, price in state["alerts"].items()
+        }
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid alert state values in {ALERTS_FILE}") from exc
+    if not math.isfinite(display_max) or display_max <= 0 or last_update_id < 0:
+        raise ValueError(f"Invalid display_max or last_update_id in {ALERTS_FILE}")
+    if any(not name or not math.isfinite(price) or price <= 0 for name, price in alerts.items()):
+        raise ValueError(f"Invalid alert name or price in {ALERTS_FILE}")
+    return {
+        "alerts": alerts,
+        "display_max": display_max,
+        "last_update_id": last_update_id,
+    }
+
+
+ALERT_STATE = load_alert_state()
+
+
+def process_telegram_commands():
+    if not BOT_TOKEN:
+        return
+    allowed_chat_ids = {str(cid) for cid in (CHAT_ID, CHAT_ID_2) if cid}
+    if not allowed_chat_ids:
+        return
+
+    try:
+        response = requests.get(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates",
+            params={"offset": ALERT_STATE["last_update_id"] + 1, "timeout": 0},
+            timeout=15,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        print(f"Telegram getUpdates failed: {exc}")
+        return
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        print("Telegram getUpdates returned an invalid response")
+        return
+
+    updates = payload.get("result", [])
+    if not isinstance(updates, list):
+        print("Telegram getUpdates result is not a list")
+        return
+
+    state_changed = False
+    max_update_id = ALERT_STATE["last_update_id"]
+    pending_replies = []
+    for update in updates:
+        if not isinstance(update, dict):
+            continue
+        update_id = update.get("update_id")
+        if isinstance(update_id, int):
+            max_update_id = max(max_update_id, update_id)
+
+        message = update.get("message") or update.get("edited_message")
+        if not isinstance(message, dict):
+            continue
+        chat = message.get("chat")
+        if not isinstance(chat, dict):
+            continue
+        chat_id = str(chat.get("id", ""))
+        if chat_id not in allowed_chat_ids:
+            continue
+        text = message.get("text", "")
+        if not isinstance(text, str) or not text.startswith("/"):
+            continue
+
+        match = re.match(r"^/([A-Za-z]+)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$", text.strip(), re.DOTALL)
+        if not match:
+            continue
+        command = match.group(1).lower()
+        arguments = (match.group(2) or "").strip()
+        reply = None
+
+        if command == "set":
+            parts = arguments.rsplit(None, 1)
+            if len(parts) != 2:
+                reply = "استفاده: /set <gem name> <price>"
+            else:
+                gem_name = parts[0].strip().casefold()
+                try:
+                    price = float(parts[1])
+                    if not gem_name or not math.isfinite(price) or price <= 0:
+                        raise ValueError
+                except ValueError:
+                    reply = "نام جم یا قیمت معتبر نیست."
+                else:
+                    ALERT_STATE["alerts"][gem_name] = price
+                    reply = f"هشدار {html.escape(gem_name)} روی ${price:g} تنظیم شد."
+                    state_changed = True
+        elif command == "del":
+            gem_name = arguments.casefold()
+            if not gem_name:
+                reply = "استفاده: /del <gem name>"
+            elif ALERT_STATE["alerts"].pop(gem_name, None) is None:
+                reply = f"هشداری برای {html.escape(gem_name)} ثبت نشده بود."
+            else:
+                reply = f"هشدار {html.escape(gem_name)} حذف شد."
+                state_changed = True
+        elif command == "list":
+            alert_lines = [
+                f"• {html.escape(name)} — ${price:g}"
+                for name, price in sorted(ALERT_STATE["alerts"].items())
+            ]
+            alerts_text = "\n".join(alert_lines) if alert_lines else "بدون هشدار فعال"
+            reply = f"هشدارها:\n{alerts_text}\nسقف گزارش: ${ALERT_STATE['display_max']:g}"
+        elif command == "max":
+            try:
+                display_max = float(arguments)
+                if not math.isfinite(display_max) or display_max <= 0:
+                    raise ValueError
+            except ValueError:
+                reply = "استفاده: /max <price> (قیمت باید مثبت باشد)"
+            else:
+                ALERT_STATE["display_max"] = display_max
+                reply = f"سقف گزارش روی ${display_max:g} تنظیم شد."
+                state_changed = True
+
+        if reply:
+            pending_replies.append((chat_id, reply))
+
+    if max_update_id != ALERT_STATE["last_update_id"]:
+        ALERT_STATE["last_update_id"] = max_update_id
+        state_changed = True
+    if state_changed:
+        save_alert_state(ALERT_STATE)
+    for chat_id, reply in pending_replies:
+        send_telegram(reply, chat_ids=[chat_id])
 
 
 def detect_variant_strict(text):
@@ -353,6 +521,8 @@ def scan_chunk(chunk_items, start_time):
 
 def scan_market():
     start_time = time.time()
+    process_telegram_commands()
+    display_max = ALERT_STATE["display_max"]
 
     api_listings = fetch_api_listings()
     raw_candidates = []
@@ -393,7 +563,7 @@ def scan_market():
         key = gem_name.lower()
         if key not in all_cheapest_by_gem or price_val < all_cheapest_by_gem[key][0]:
             all_cheapest_by_gem[key] = (price_val, variant, gem_name, item_url)
-        if price_val > MAX_DISPLAY_PRICE:
+        if price_val > display_max:
             continue
         if key not in cheapest_by_gem or price_val < cheapest_by_gem[key][0]:
             cheapest_by_gem[key] = (price_val, variant, gem_name, item_url)
@@ -410,8 +580,29 @@ def scan_market():
         f"checked={checked_count}/{len(targets)} elapsed={elapsed}s "
         f"gems={scan_statuses['gems']} genuinely_empty={scan_statuses['genuinely_empty']} "
         f"timeout={scan_statuses['timeout']} challenge={scan_statuses['challenge']} "
-        f"error={scan_statuses['error']} found_under_800={len(found)}"
+        f"error={scan_statuses['error']} found_under_{display_max:g}={len(found)}"
     )
+
+    alert_hits = [
+        (name, values)
+        for name, values in all_cheapest_by_gem.items()
+        if name in ALERT_STATE["alerts"] and values[0] <= ALERT_STATE["alerts"][name]
+    ]
+    if ALERT_CHAT_ID and alert_hits:
+        alert_lines = ["🔴 هشدار قیمت:"]
+        for name, (price, variant, gem, link) in alert_hits:
+            target_price = ALERT_STATE["alerts"][name]
+            safe_gem = html.escape(gem)
+            safe_link = html.escape(link, quote=True)
+            alert_lines.append(
+                f"🔴 <a href='{safe_link}'>{safe_gem}</a> — "
+                f"${price:.2f} (هدف: ${target_price:g})"
+            )
+        send_telegram(
+            "\n".join(alert_lines),
+            chat_ids=[ALERT_CHAT_ID],
+            disable_notification=False,
+        )
 
     if not found:
         if not targets:
@@ -422,7 +613,7 @@ def scan_market():
             )
         elif all_cheapest_by_gem:
             send_telegram(
-                f"ℹ️ جمی پیدا شد، اما هیچ آیتم زیر ${int(MAX_DISPLAY_PRICE)} وجود ندارد "
+                f"ℹ️ جمی پیدا شد، اما هیچ آیتم زیر ${display_max:g} وجود ندارد "
                 f"(<b>{checked_count}/{len(targets)}</b> آگهی در {elapsed} ثانیه)."
             )
         elif confirmed_empty:
@@ -440,12 +631,16 @@ def scan_market():
         return
 
     lines = [
-        f"💎 زیر ${int(MAX_DISPLAY_PRICE)} ({len(found)} | {checked_count}/{len(targets)}):"
+        f"💎 زیر ${display_max:g} ({len(found)} | {checked_count}/{len(targets)}):"
     ]
     for price, variant, gem, link in found:
         p_str = f"${price:.2f}".rstrip("0").rstrip(".") if price < 999999.0 else "نامشخص"
         badge = "⭐ " if any(p in gem.lower() for p in PRIORITY_GEMS) else ""
-        lines.append(f"{badge}<a href='{link}'>{gem}</a> [{variant}] — {p_str}")
+        alert_badge = "🔴 " if price <= ALERT_STATE["alerts"].get(gem.casefold(), 0) else ""
+        lines.append(
+            f"{alert_badge}{badge}<a href='{html.escape(link, quote=True)}'>"
+            f"{html.escape(gem)}</a> [{html.escape(variant)}] — {p_str}"
+        )
 
     send_telegram("\n".join(lines))
 
