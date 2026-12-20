@@ -27,6 +27,7 @@ PAGE_RETRY_TIMEOUT_MS = 3500
 PAGE_CONTENT_TIMEOUT_MS = 2500
 PAGE_RETRY_WAIT_MS = 250
 ALERTS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alerts.json")
+RUN_TIMINGS = {}
 
 PRIORITY_GEMS = {
     "creator's light",
@@ -97,66 +98,78 @@ HTTP_SESSION.mount("http://", HTTP_ADAPTER)
 HTTP_SESSION.mount("https://", HTTP_ADAPTER)
 
 
+def add_run_timing(name, elapsed):
+    RUN_TIMINGS[name] = RUN_TIMINGS.get(name, 0.0) + elapsed
+
+
 def send_telegram(text, chat_ids=None, disable_notification=False):
-    if not BOT_TOKEN:
-        return
-    recipients = chat_ids if chat_ids is not None else (CHAT_ID, CHAT_ID_2)
-    recipients = [str(cid) for cid in recipients if str(cid).strip()]
-    if not recipients:
-        return
+    stage_start = time.monotonic()
+    try:
+        if not BOT_TOKEN:
+            return
+        recipients = chat_ids if chat_ids is not None else (CHAT_ID, CHAT_ID_2)
+        recipients = [str(cid) for cid in recipients if str(cid).strip()]
+        if not recipients:
+            return
 
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    clean_text = text if (text and text.strip()) else "ℹ️ اسکن تمام شد."
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+        clean_text = text if (text and text.strip()) else "ℹ️ اسکن تمام شد."
 
-    chunks = []
-    current = ""
-    for line in clean_text.splitlines(keepends=True):
-        visible_text = re.sub(r"<[^>]*>", "", current + line)
-        if len(visible_text) > MAX_TELEGRAM_MESSAGE_LENGTH and current:
+        chunks = []
+        current = ""
+        for line in clean_text.splitlines(keepends=True):
+            visible_text = re.sub(r"<[^>]*>", "", current + line)
+            if len(visible_text) > MAX_TELEGRAM_MESSAGE_LENGTH and current:
+                chunks.append(current)
+                current = line
+            else:
+                current += line
+        if current:
             chunks.append(current)
-            current = line
-        else:
-            current += line
-    if current:
-        chunks.append(current)
 
-    for cid in recipients:
-        for chunk in chunks:
-            try:
-                resp = HTTP_SESSION.post(
-                    url,
-                    data={
-                        "chat_id": cid,
-                        "text": chunk,
-                        "parse_mode": "HTML",
-                        "disable_web_page_preview": True,
-                        "disable_notification": disable_notification,
-                    },
-                    timeout=(3, 7),
-                )
-                if resp.status_code != 200:
-                    fallback = HTTP_SESSION.post(
+        for cid in recipients:
+            for chunk in chunks:
+                try:
+                    resp = HTTP_SESSION.post(
                         url,
                         data={
                             "chat_id": cid,
                             "text": chunk,
+                            "parse_mode": "HTML",
                             "disable_web_page_preview": True,
                             "disable_notification": disable_notification,
                         },
                         timeout=(3, 7),
                     )
-                    if fallback.status_code != 200:
-                        print(f"Telegram send failed: chat_id={cid} http={fallback.status_code}")
-            except requests.RequestException as exc:
-                print(f"Telegram send failed: chat_id={cid} error={exc}")
+                    if resp.status_code != 200:
+                        fallback = HTTP_SESSION.post(
+                            url,
+                            data={
+                                "chat_id": cid,
+                                "text": chunk,
+                                "disable_web_page_preview": True,
+                                "disable_notification": disable_notification,
+                            },
+                            timeout=(3, 7),
+                        )
+                        if fallback.status_code != 200:
+                            print(f"Telegram send failed: chat_id={cid} http={fallback.status_code}")
+                except requests.RequestException as exc:
+                    print(f"Telegram send failed: chat_id={cid} error={exc}")
+    finally:
+        add_run_timing("telegram_send", time.monotonic() - stage_start)
 
 
 def save_alert_state(state):
-    temp_path = ALERTS_FILE + ".tmp"
-    with open(temp_path, "w", encoding="utf-8") as state_file:
-        json.dump(state, state_file, ensure_ascii=False, indent=2)
-        state_file.write("\n")
-    os.replace(temp_path, ALERTS_FILE)
+    stage_start = time.monotonic()
+    try:
+        temp_path = ALERTS_FILE + ".tmp"
+        with open(temp_path, "w", encoding="utf-8") as state_file:
+            json.dump(state, state_file, ensure_ascii=False, indent=2)
+            state_file.write("\n")
+        os.replace(temp_path, ALERTS_FILE)
+    finally:
+        add_run_timing("state_save", time.monotonic() - stage_start)
 
 
 def load_alert_state():
@@ -203,6 +216,7 @@ def process_telegram_commands():
     if not allowed_chat_ids:
         return
 
+    get_updates_start = time.monotonic()
     try:
         response = HTTP_SESSION.get(
             f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates",
@@ -214,6 +228,8 @@ def process_telegram_commands():
     except (requests.RequestException, ValueError) as exc:
         print(f"Telegram getUpdates failed: {exc}")
         return
+    finally:
+        add_run_timing("getUpdates", time.monotonic() - get_updates_start)
     if not isinstance(payload, dict) or not payload.get("ok"):
         print("Telegram getUpdates returned an invalid response")
         return
@@ -474,7 +490,8 @@ def build_targets(api_listings):
     return selected
 
 
-def scan_chunk(chunk_items, start_time):
+def scan_chunk(chunk_items, start_time, worker_id):
+    worker_start = time.monotonic()
     local_candidates = []
     local_checked = 0
     local_statuses = {
@@ -600,24 +617,37 @@ def scan_chunk(chunk_items, start_time):
         local_statuses["error"] += 1
         print(f"Browser classification: browser-error {exc.__class__.__name__}: {exc}")
 
+    worker_elapsed = time.monotonic() - worker_start
+    average_per_item = worker_elapsed / local_checked if local_checked else 0.0
+    print(
+        f"Worker {worker_id} timing: checked={local_checked}/{len(chunk_items)} "
+        f"elapsed={worker_elapsed:.1f}s "
+        f"avg_per_item={average_per_item:.2f}s"
+    )
     return local_checked, local_candidates, local_statuses
 
 
 def log_run_timings(start_time, timings):
     elapsed = time.monotonic() - start_time
+    scan_elapsed = sum(timings.get(name, 0.0) for name in ("api", "target_dedup", "scraping"))
     print(
         "Run timings: "
         f"total={elapsed:.1f}s "
         f"telegram_commands={timings.get('telegram_commands', 0.0):.1f}s "
+        f"getUpdates={RUN_TIMINGS.get('getUpdates', 0.0):.1f}s "
         f"api={timings.get('api', 0.0):.1f}s "
         f"target_dedup={timings.get('target_dedup', 0.0):.1f}s "
         f"scraping={timings.get('scraping', 0.0):.1f}s "
-        f"aggregation_reporting={timings.get('aggregation_reporting', 0.0):.1f}s"
+        f"scan={scan_elapsed:.1f}s "
+        f"aggregation_reporting={timings.get('aggregation_reporting', 0.0):.1f}s "
+        f"telegram_send={RUN_TIMINGS.get('telegram_send', 0.0):.1f}s "
+        f"state_save={RUN_TIMINGS.get('state_save', 0.0):.1f}s"
     )
 
 
 def scan_market():
     start_time = time.monotonic()
+    RUN_TIMINGS.clear()
     timings = {}
     stage_start = time.monotonic()
     process_telegram_commands()
@@ -644,7 +674,10 @@ def scan_market():
     if targets:
         chunks = [targets[i::WORKERS] for i in range(WORKERS) if targets[i::WORKERS]]
         with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
-            futures = [pool.submit(scan_chunk, ch, start_time) for ch in chunks]
+            futures = [
+                pool.submit(scan_chunk, ch, start_time, worker_id)
+                for worker_id, ch in enumerate(chunks, start=1)
+            ]
             for fut in as_completed(futures):
                 try:
                     c_cnt, c_items, c_statuses = fut.result()
