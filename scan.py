@@ -21,7 +21,7 @@ MAX_PRICE = 5000.0  # سقف قیمت به دلار (قابل تغییر)
 MAX_DISPLAY_PRICE = 800.0  # سقف آیتم‌های نمایش داده‌شده در گزارش تلگرام
 MAX_TELEGRAM_MESSAGE_LENGTH = 4050
 MAX_RUNTIME_SEC = 840  # ۱۴ دقیقه
-WORKERS = 4  # ۴ مرورگر هم‌زمان مثل قبل
+WORKERS = max(1, int(os.environ.get("SCAN_WORKERS", "4")))  # تعداد مرورگرهای هم‌زمان (پیش‌فرض ۴)
 PAGE_TIMEOUT_MS = 6000
 PAGE_RETRY_TIMEOUT_MS = 3500
 PAGE_CONTENT_TIMEOUT_MS = 2500
@@ -568,7 +568,11 @@ def scan_chunk(chunk_items, start_time, worker_id):
         with sync_playwright() as p:
             browser = p.chromium.launch(
                 headless=True,
-                args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-blink-features=AutomationControlled",
+                ],
             )
             context = browser.new_context(
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
