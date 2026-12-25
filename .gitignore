@@ -2,4 +2,12 @@
 .venv/
 __pycache__/
 *.pyc
+*.lock
+logs/
 alerts.json.tmp
+bot_ux_state.json
+bot_control.json
+gem_alert_sent.json
+managed_targets.json
+managed_buys.json
+managed_sells.json
